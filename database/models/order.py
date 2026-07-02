@@ -1,0 +1,113 @@
+from datetime import datetime, timezone
+from enum import Enum
+from typing import TYPE_CHECKING, Optional
+
+from sqlalchemy import JSON, Column
+from sqlmodel import Field, Relationship, SQLModel
+
+if TYPE_CHECKING:
+    from database.models.product import Product
+    from database.models.user import User
+
+
+class OrderStatus(str, Enum):
+    pending = "pending"
+    paid = "paid"
+    shipped = "shipped"
+    delivered = "delivered"
+    cancelled = "cancelled"
+
+
+class OrderItemBase(SQLModel):
+    product_id: Optional[int] = Field(default=None, foreign_key="product.id")
+    product_name: str = Field(max_length=255)
+    unit_price_cents: int = Field(ge=0)
+    quantity: int = Field(ge=1)
+    size: str = Field(default="One Size", max_length=32)
+
+
+class OrderItem(OrderItemBase, table=True):
+    __tablename__ = "order_item"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    order_id: int = Field(foreign_key="order.id", index=True)
+    order: "Order" = Relationship(back_populates="items")
+    product: Optional["Product"] = Relationship()
+
+
+class OrderItemPublic(OrderItemBase):
+    id: int
+
+
+class OrderBase(SQLModel):
+    currency: str = Field(default="ZAR", min_length=3, max_length=3)
+    shipping_address: Optional[dict] = Field(default=None, sa_column=Column(JSON))
+    # Shipping / Bob Go fields
+    shipping_cents: int = Field(default=0, ge=0)
+    shipping_service_code: Optional[str] = Field(default=None, max_length=100)
+    shipping_service_name: Optional[str] = Field(default=None, max_length=255)
+
+
+class Order(OrderBase, table=True):
+    __tablename__ = "order"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    status: str = Field(default=OrderStatus.pending.value, max_length=32)
+    total_cents: int = Field(default=0, ge=0)
+    paystack_reference: Optional[str] = Field(
+        default=None, max_length=255, index=True
+    )
+    bobgo_shipment_id: Optional[str] = Field(default=None, max_length=255, index=True)
+    tracking_reference: Optional[str] = Field(default=None, max_length=255, index=True)
+    tracking_url: Optional[str] = Field(default=None, max_length=1024)
+    shipment_status: Optional[str] = Field(default=None, max_length=64)
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+    )
+    updated_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+    )
+
+    user: "User" = Relationship(back_populates="orders")
+    items: list["OrderItem"] = Relationship(
+        back_populates="order",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+
+
+class OrderCreate(SQLModel):
+    shipping_address: Optional[dict] = None
+
+
+class OrderPublic(OrderBase):
+    id: int
+    status: str
+    total_cents: int
+    paystack_reference: Optional[str] = None
+    tracking_reference: Optional[str] = None
+    tracking_url: Optional[str] = None
+    shipment_status: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+    items: list[OrderItemPublic] = []
+
+
+class CheckoutResponse(SQLModel):
+    order_id: int
+    authorization_url: str
+    reference: str
+
+
+class OrderVerifyResponse(SQLModel):
+    order: OrderPublic
+    payment_status: str
+
+
+class AdminOrderPublic(OrderPublic):
+    user_id: int
+    user_email: str
+
+
+class OrderStatusUpdate(SQLModel):
+    status: OrderStatus

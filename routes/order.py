@@ -1,0 +1,61 @@
+from typing import Optional
+
+from fastapi import APIRouter, Depends, Query
+from sqlmodel import Session
+
+from database.models import (
+    AdminOrderPublic,
+    CheckoutResponse,
+    OrderCreate,
+    OrderPublic,
+    OrderStatus,
+    OrderStatusUpdate,
+    OrderVerifyResponse,
+)
+from database.models.user import UserPublic
+from database.session import get_session
+from dependencies.user import get_active_user
+from services.order_service import OrderService
+
+router = APIRouter(prefix="/orders", tags=["orders"])
+
+
+@router.post("/checkout", response_model=CheckoutResponse)
+async def checkout(
+    order_create: OrderCreate,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(get_active_user),
+):
+    return await OrderService.checkout(
+        user=current_user, order_create=order_create, session=session
+    )
+
+
+@router.get("/verify/{reference}", response_model=OrderVerifyResponse)
+async def verify_payment(
+    reference: str,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(get_active_user),
+):
+    return await OrderService.verify_payment(
+        user=current_user, reference=reference, session=session
+    )
+
+
+@router.get("/", response_model=list[OrderPublic])
+async def list_orders(
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(get_active_user),
+):
+    return await OrderService.list_orders(user=current_user, session=session)
+
+
+@router.get("/{order_id}", response_model=OrderPublic)
+async def get_order(
+    order_id: int,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(get_active_user),
+):
+    return await OrderService.get_order(
+        user=current_user, order_id=order_id, session=session
+    )
