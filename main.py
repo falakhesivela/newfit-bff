@@ -39,6 +39,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:3000",
+        "https://www.newfit.co.za",
+        "https://newfit.co.za",
         "https://langa-shop.vercel.app",
     ],
     allow_origin_regex=r"https://langa-shop-.*\.vercel\.app",
