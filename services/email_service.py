@@ -98,7 +98,13 @@ class EmailService:
     async def send_order_confirmation(*, to: str, order, items) -> bool:
         currency = order.currency
         money = EmailService._format_money
-        subtotal_cents = max((order.total_cents or 0) - (order.shipping_cents or 0), 0)
+        discount_cents = getattr(order, "discount_cents", 0) or 0
+        subtotal_cents = max(
+            (order.total_cents or 0)
+            - (order.shipping_cents or 0)
+            + discount_cents,
+            0,
+        )
 
         # Plain-text and HTML line items.
         text_lines = []
@@ -129,7 +135,12 @@ class EmailService:
             f"Reference: {order.paystack_reference or '-'}\n\n"
             f"Items:\n" + "\n".join(text_lines) + "\n\n"
             f"Subtotal: {money(subtotal_cents, currency)}\n"
-            f"Shipping: {money(order.shipping_cents, currency)}\n"
+            + (
+                f"Discount ({order.discount_code}): -{money(discount_cents, currency)}\n"
+                if discount_cents > 0
+                else ""
+            )
+            + f"Shipping: {money(order.shipping_cents, currency)}\n"
             f"Total: {money(order.total_cents, currency)}\n"
         )
         if track_link:
@@ -147,6 +158,10 @@ class EmailService:
       <td style="padding:10px 0 2px;color:#666">Subtotal</td>
       <td style="padding:10px 0 2px;text-align:right">{money(subtotal_cents, currency)}</td>
     </tr>
+    {f'''<tr>
+      <td style="padding:2px 0;color:#666">Discount ({order.discount_code})</td>
+      <td style="padding:2px 0;text-align:right">-{money(discount_cents, currency)}</td>
+    </tr>''' if discount_cents > 0 else ''}
     <tr>
       <td style="padding:2px 0;color:#666">Shipping</td>
       <td style="padding:2px 0;text-align:right">{money(order.shipping_cents, currency)}</td>

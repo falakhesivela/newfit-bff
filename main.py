@@ -12,6 +12,7 @@ from routes.uploads import router as uploads_router
 from routes.admin import router as admin_router
 from routes.shipping import router as shipping_router
 from routes.promotion import router as promotion_router
+from routes.discount import router as discount_router
 from fastapi.middleware.cors import CORSMiddleware
 
 
@@ -33,6 +34,7 @@ app.include_router(uploads_router)
 app.include_router(admin_router)
 app.include_router(shipping_router)
 app.include_router(promotion_router)
+app.include_router(discount_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

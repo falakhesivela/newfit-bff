@@ -43,6 +43,9 @@ class OrderItemPublic(OrderItemBase):
 class OrderBase(SQLModel):
     currency: str = Field(default="ZAR", min_length=3, max_length=3)
     shipping_address: Optional[dict] = Field(default=None, sa_column=Column(JSON))
+    # Discount applied to the merchandise subtotal (never shipping).
+    discount_code: Optional[str] = Field(default=None, max_length=40)
+    discount_cents: int = Field(default=0, ge=0)
     # Shipping / Bob Go fields
     shipping_cents: int = Field(default=0, ge=0)
     shipping_service_code: Optional[str] = Field(default=None, max_length=100)
@@ -82,6 +85,7 @@ class OrderCreate(SQLModel):
     shipping_address: Optional[dict] = None
     # Unique rate id from GET /shipping/rates (provider:service_code).
     shipping_rate_id: Optional[str] = None
+    discount_code: Optional[str] = Field(default=None, max_length=40)
 
 
 class GuestCartItemInput(SQLModel):
@@ -104,6 +108,7 @@ class GuestCheckoutCreate(SQLModel):
     full_name: Optional[str] = Field(default=None, max_length=255)
     shipping_address: Optional[dict] = None
     shipping_rate_id: Optional[str] = None
+    discount_code: Optional[str] = Field(default=None, max_length=40)
     items: list[GuestCartItemInput] = Field(default_factory=list)
 
 
@@ -143,3 +148,17 @@ class OrderStatusUpdate(SQLModel):
 class AdminOrderListResponse(SQLModel):
     items: list[AdminOrderPublic] = []
     total: int = 0
+
+
+class AdminCustomerDetail(SQLModel):
+    """Admin view of one customer: profile plus purchase history/stats."""
+
+    user: "UserPublic"
+    order_count: int = 0
+    total_spent_cents: int = 0
+    orders: list[AdminOrderPublic] = []
+
+
+from database.models.user import UserPublic  # noqa: E402 - runtime ref for the model above
+
+AdminCustomerDetail.model_rebuild()

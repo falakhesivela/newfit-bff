@@ -3,11 +3,12 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import HTTPException
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import selectinload
 from sqlmodel import Session, select
 
 from database.models import (
+    AdminOrderListResponse,
     AdminOrderPublic,
     CheckoutResponse,
     GuestCheckoutCreate,
@@ -26,6 +27,7 @@ from database.models.user import User, UserPublic
 from services.auth_service import AuthService
 from services.bobgo_service import BobGoService
 from services.cart_service import CartService
+from services.discount_service import DiscountService
 from services.email_service import EmailService
 from services.paystack_service import PaystackService
 from services.product_service import ProductService
@@ -82,6 +84,8 @@ class OrderService:
             currency=order.currency,
             paystack_reference=order.paystack_reference,
             shipping_address=order.shipping_address,
+            discount_code=order.discount_code,
+            discount_cents=order.discount_cents,
             shipping_cents=order.shipping_cents,
             shipping_service_code=order.shipping_service_code,
             shipping_service_name=order.shipping_service_name,
@@ -139,6 +143,10 @@ class OrderService:
 
         OrderService._adjust_stock(order, session, restock=False)
 
+        # Discount usage counts only successful payments, so abandoned pending
+        # checkouts never consume a code's limited uses.
+        DiscountService.record_use(order.discount_code, session)
+
         order.status = OrderStatus.paid.value
         order.updated_at = datetime.now(timezone.utc)
         session.add(order)
@@ -164,6 +172,30 @@ class OrderService:
             )
         except Exception:  # noqa: BLE001 - confirmation email is non-critical
             pass
+
+    @staticmethod
+    async def resend_confirmation_email(order_id: int, session: Session) -> bool:
+        """Re-send the order confirmation email on demand from the admin.
+        Returns True when the email was actually sent."""
+        order = session.get(Order, order_id)
+        if not order:
+            raise HTTPException(status_code=404, detail="Order not found")
+        user = session.get(User, order.user_id)
+        if not user or not user.email:
+            raise HTTPException(
+                status_code=400, detail="Order has no customer email"
+            )
+        if not EmailService.is_configured():
+            raise HTTPException(
+                status_code=503,
+                detail="Email is not configured on the server (SMTP settings missing).",
+            )
+        items = session.exec(
+            select(OrderItem).where(OrderItem.order_id == order.id)
+        ).all()
+        return await EmailService.send_order_confirmation(
+            to=user.email, order=order, items=items
+        )
 
     @staticmethod
     async def _resolve_shipping(
@@ -206,6 +238,7 @@ class OrderService:
         line_items: list["_OrderLine"],
         shipping_address: Optional[dict],
         shipping_rate_id: Optional[str],
+        discount_code: Optional[str],
         session: Session,
     ) -> CheckoutResponse:
         """Create a pending order + items for the given (already validated)
@@ -219,6 +252,19 @@ class OrderService:
         )
         currency = line_items[0].product.currency
 
+        # Discounts are re-validated server-side against the real subtotal, so
+        # a stale/invalid code fails the checkout rather than silently pricing
+        # the order wrong.
+        applied_code: Optional[str] = None
+        discount_cents = 0
+        if discount_code and discount_code.strip():
+            discount, discount_cents = DiscountService.validate_code(
+                code=discount_code,
+                subtotal_cents=subtotal_cents,
+                session=session,
+            )
+            applied_code = discount.code
+
         # Resolve shipping: re-fetch the selected rate from Bob Go so the price
         # is server-validated (never trust a client-supplied shipping amount).
         (
@@ -231,7 +277,7 @@ class OrderService:
             address_dict=shipping_address,
             shipping_items=line_items,
         )
-        total_cents = subtotal_cents + shipping_cents
+        total_cents = subtotal_cents - discount_cents + shipping_cents
 
         order = Order(
             user_id=user_id,
@@ -239,6 +285,8 @@ class OrderService:
             total_cents=total_cents,
             currency=currency,
             shipping_address=shipping_address,
+            discount_code=applied_code,
+            discount_cents=discount_cents,
             shipping_cents=shipping_cents,
             shipping_service_code=service_code,
             shipping_service_name=service_name,
@@ -342,6 +390,7 @@ class OrderService:
             line_items=line_items,
             shipping_address=order_create.shipping_address,
             shipping_rate_id=order_create.shipping_rate_id,
+            discount_code=order_create.discount_code,
             session=session,
         )
 
@@ -452,6 +501,7 @@ class OrderService:
             line_items=line_items,
             shipping_address=shipping_address,
             shipping_rate_id=data.shipping_rate_id,
+            discount_code=data.discount_code,
             session=session,
         )
 
@@ -642,21 +692,51 @@ class OrderService:
     async def list_admin_orders(
         session: Session,
         status: Optional[str] = None,
-    ) -> list[AdminOrderPublic]:
-        statement = (
-            select(Order, User.email)
-            .join(User, User.id == Order.user_id)
+        q: Optional[str] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
+        limit: int = 25,
+        offset: int = 0,
+    ) -> AdminOrderListResponse:
+        def apply_filters(statement):
+            statement = statement.join(User, User.id == Order.user_id)
+            if status:
+                statement = statement.where(Order.status == status)
+            if q:
+                term = q.strip()
+                clauses = [
+                    User.email.ilike(f"%{term}%"),
+                    Order.paystack_reference.ilike(f"%{term}%"),
+                    Order.tracking_reference.ilike(f"%{term}%"),
+                ]
+                # A bare number (optionally prefixed with '#') matches the order id.
+                digits = term.lstrip("#")
+                if digits.isdigit():
+                    clauses.append(Order.id == int(digits))
+                statement = statement.where(or_(*clauses))
+            if date_from:
+                statement = statement.where(Order.created_at >= date_from)
+            if date_to:
+                statement = statement.where(Order.created_at <= date_to)
+            return statement
+
+        total = int(
+            session.exec(apply_filters(select(func.count(Order.id)))).one()
+        )
+        rows = session.exec(
+            apply_filters(select(Order, User.email))
             .options(selectinload(Order.items))
             .order_by(Order.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+        return AdminOrderListResponse(
+            items=[
+                OrderService._to_admin_public(order, user_email)
+                for order, user_email in rows
+            ],
+            total=total,
         )
-        if status:
-            statement = statement.where(Order.status == status)
-
-        rows = session.exec(statement).all()
-        return [
-            OrderService._to_admin_public(order, user_email)
-            for order, user_email in rows
-        ]
 
     @staticmethod
     async def get_admin_order(
