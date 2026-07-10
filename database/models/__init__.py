@@ -29,12 +29,25 @@ from database.models.product import (
     ProductUpdate,
     ShopProductPublic,
 )
+from database.models.promotion import (
+    Promotion,
+    PromotionBase,
+    PromotionCreate,
+    PromotionPlacement,
+    PromotionPublic,
+    PromotionUpdate,
+)
 from database.models.cart import (
     CartItem,
     CartItemBase,
     CartItemCreate,
     CartItemPublic,
     CartItemUpdate,
+)
+from database.models.wishlist import (
+    WishlistItem,
+    WishlistItemCreate,
+    WishlistItemPublic,
 )
 from database.models.shipping import (
     RateRequest,
@@ -44,6 +57,8 @@ from database.models.shipping import (
 from database.models.order import (
     AdminOrderPublic,
     CheckoutResponse,
+    GuestCartItemInput,
+    GuestCheckoutCreate,
     Order,
     OrderBase,
     OrderCreate,
@@ -81,12 +96,23 @@ __all__ = [
     "ProductPublic",
     "ProductUpdate",
     "ShopProductPublic",
+    "Promotion",
+    "PromotionBase",
+    "PromotionCreate",
+    "PromotionPlacement",
+    "PromotionPublic",
+    "PromotionUpdate",
     "CartItem",
     "CartItemBase",
     "CartItemCreate",
     "CartItemPublic",
     "CartItemUpdate",
+    "WishlistItem",
+    "WishlistItemCreate",
+    "WishlistItemPublic",
     "CheckoutResponse",
+    "GuestCartItemInput",
+    "GuestCheckoutCreate",
     "AdminOrderPublic",
     "Order",
     "OrderBase",

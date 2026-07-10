@@ -6,6 +6,7 @@ from sqlmodel import Session
 from database.models import (
     AdminOrderPublic,
     CheckoutResponse,
+    GuestCheckoutCreate,
     OrderCreate,
     OrderPublic,
     OrderStatus,
@@ -28,6 +29,25 @@ async def checkout(
 ):
     return await OrderService.checkout(
         user=current_user, order_create=order_create, session=session
+    )
+
+
+@router.post("/guest/checkout", response_model=CheckoutResponse)
+async def guest_checkout(
+    data: GuestCheckoutCreate,
+    session: Session = Depends(get_session),
+):
+    return await OrderService.guest_checkout(data=data, session=session)
+
+
+@router.get("/guest/verify/{reference}", response_model=OrderVerifyResponse)
+async def guest_verify_payment(
+    reference: str,
+    email: str = Query(..., description="Email used at guest checkout"),
+    session: Session = Depends(get_session),
+):
+    return await OrderService.guest_verify_payment(
+        reference=reference, email=email, session=session
     )
 
 

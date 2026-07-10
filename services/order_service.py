@@ -1,13 +1,16 @@
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import HTTPException
+from sqlalchemy import func
 from sqlalchemy.orm import selectinload
 from sqlmodel import Session, select
 
 from database.models import (
     AdminOrderPublic,
     CheckoutResponse,
+    GuestCheckoutCreate,
     Order,
     OrderCreate,
     OrderItem,
@@ -18,9 +21,31 @@ from database.models import (
     Product,
 )
 from database.models.cart import CartItem
+from database.models.shipping import ShippingAddress
 from database.models.user import User, UserPublic
+from services.auth_service import AuthService
+from services.bobgo_service import BobGoService
 from services.cart_service import CartService
+from services.email_service import EmailService
 from services.paystack_service import PaystackService
+from services.product_service import ProductService
+from services.stock_utils import (
+    adjust_variant_stock,
+    get_variant_stock,
+    has_variant_stock,
+    variant_key,
+)
+
+@dataclass
+class _OrderLine:
+    """One resolved purchase line: a real Product plus the size/color/quantity
+    being ordered. Exposes `.product`/`.quantity` so it also feeds Bob Go's
+    parcel builder directly."""
+
+    product: Product
+    size: str
+    color: Optional[str]
+    quantity: int
 
 
 # Statuses in which the order's stock has been committed (deducted from inventory).
@@ -60,6 +85,7 @@ class OrderService:
             shipping_cents=order.shipping_cents,
             shipping_service_code=order.shipping_service_code,
             shipping_service_name=order.shipping_service_name,
+            shipping_provider=order.shipping_provider,
             tracking_reference=order.tracking_reference,
             tracking_url=order.tracking_url,
             shipment_status=order.shipment_status,
@@ -91,15 +117,19 @@ class OrderService:
             product = session.get(Product, item.product_id)
             if not product:
                 continue
-            if restock:
-                product.stock += item.quantity
-            else:
-                if product.stock < item.quantity:
+            delta = item.quantity if restock else -item.quantity
+            if not restock:
+                available = get_variant_stock(
+                    product, item.size, item.color
+                )
+                if available < item.quantity:
                     raise HTTPException(
                         status_code=400,
                         detail=f"Insufficient stock for '{item.product_name}'",
                     )
-                product.stock -= item.quantity
+            adjust_variant_stock(
+                product, item.size, item.color, delta=delta
+            )
             session.add(product)
 
     @staticmethod
@@ -114,6 +144,143 @@ class OrderService:
         session.add(order)
         await CartService.clear_cart_for_user(order.user_id, session)
         session.commit()
+
+        # Best-effort confirmation email; must never affect fulfillment.
+        await OrderService._send_confirmation_email(order, session)
+
+    @staticmethod
+    async def _send_confirmation_email(order: Order, session: Session) -> None:
+        if not EmailService.is_configured():
+            return
+        try:
+            user = session.get(User, order.user_id)
+            if not user or not user.email:
+                return
+            items = session.exec(
+                select(OrderItem).where(OrderItem.order_id == order.id)
+            ).all()
+            await EmailService.send_order_confirmation(
+                to=user.email, order=order, items=items
+            )
+        except Exception:  # noqa: BLE001 - confirmation email is non-critical
+            pass
+
+    @staticmethod
+    async def _resolve_shipping(
+        rate_id: Optional[str],
+        address_dict: Optional[dict],
+        shipping_items: list,
+    ) -> tuple[int, Optional[str], Optional[str], Optional[str]]:
+        """Return (shipping_cents, service_code, service_name, provider) for the
+        selected Bob Go rate, re-fetched and validated server-side. Returns zeros
+        when shipping isn't applicable (no selection, no address, or Bob Go off).
+
+        `shipping_items` only needs objects exposing `.product` and `.quantity`
+        (both cart items and the guest shim below satisfy this)."""
+        if not rate_id or not address_dict or not BobGoService.is_configured():
+            return 0, None, None, None
+
+        try:
+            destination = ShippingAddress(**address_dict)
+        except Exception:
+            raise HTTPException(
+                status_code=400, detail="Invalid shipping address."
+            )
+
+        rates = await BobGoService.get_rates(
+            destination=destination, items=shipping_items
+        )
+        match = next((r for r in rates if r.id == rate_id), None)
+        if not match:
+            raise HTTPException(
+                status_code=400,
+                detail="Selected shipping option is no longer available. Please refresh rates.",
+            )
+        return match.price_cents, match.service_code, match.service_name, match.provider_slug
+
+    @staticmethod
+    async def _initiate_order(
+        *,
+        user_id: int,
+        email: str,
+        line_items: list["_OrderLine"],
+        shipping_address: Optional[dict],
+        shipping_rate_id: Optional[str],
+        session: Session,
+    ) -> CheckoutResponse:
+        """Create a pending order + items for the given (already validated)
+        product lines, resolve shipping, and open a Paystack transaction.
+
+        Shared by both the logged-in cart checkout and guest checkout. Prices
+        always come from the product record, never from the client."""
+        subtotal_cents = sum(
+            ProductService.effective_price_cents(line.product) * line.quantity
+            for line in line_items
+        )
+        currency = line_items[0].product.currency
+
+        # Resolve shipping: re-fetch the selected rate from Bob Go so the price
+        # is server-validated (never trust a client-supplied shipping amount).
+        (
+            shipping_cents,
+            service_code,
+            service_name,
+            provider,
+        ) = await OrderService._resolve_shipping(
+            rate_id=shipping_rate_id,
+            address_dict=shipping_address,
+            shipping_items=line_items,
+        )
+        total_cents = subtotal_cents + shipping_cents
+
+        order = Order(
+            user_id=user_id,
+            status=OrderStatus.pending.value,
+            total_cents=total_cents,
+            currency=currency,
+            shipping_address=shipping_address,
+            shipping_cents=shipping_cents,
+            shipping_service_code=service_code,
+            shipping_service_name=service_name,
+            shipping_provider=provider,
+        )
+        session.add(order)
+        session.flush()
+
+        for line in line_items:
+            product = line.product
+            session.add(
+                OrderItem(
+                    order_id=order.id,
+                    product_id=product.id,
+                    product_name=product.name,
+                    unit_price_cents=ProductService.effective_price_cents(product),
+                    quantity=line.quantity,
+                    size=line.size,
+                    color=line.color or None,
+                )
+            )
+
+        reference = PaystackService.generate_reference(order.id)
+        order.paystack_reference = reference
+        order.updated_at = datetime.now(timezone.utc)
+        session.add(order)
+        session.commit()
+        session.refresh(order)
+
+        paystack_data = await PaystackService.initialize_transaction(
+            email=email,
+            amount_cents=total_cents,
+            reference=reference,
+            currency=currency,
+            order_id=order.id,
+        )
+
+        return CheckoutResponse(
+            order_id=order.id,
+            authorization_url=paystack_data["authorization_url"],
+            reference=paystack_data["reference"],
+        )
 
     @staticmethod
     async def checkout(
@@ -133,6 +300,8 @@ class OrderService:
         if not cart_items:
             raise HTTPException(status_code=400, detail="Cart is empty")
 
+        line_items: list[_OrderLine] = []
+        stock_needed: dict[str, int] = {}
         for cart_item in cart_items:
             product = cart_item.product
             if not product or not product.is_active:
@@ -140,63 +309,150 @@ class OrderService:
                     status_code=400,
                     detail=f"Product '{cart_item.product_id}' is not available",
                 )
-            if product.stock < cart_item.quantity:
+            key = (
+                f"{product.id}:{variant_key(cart_item.size, cart_item.color)}"
+                if has_variant_stock(product)
+                else str(product.id)
+            )
+            stock_needed[key] = stock_needed.get(key, 0) + cart_item.quantity
+            available = get_variant_stock(
+                product, cart_item.size, cart_item.color
+            )
+            if available < stock_needed[key]:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Insufficient stock for '{product.name}'",
                 )
-
-        total_cents = sum(
-            item.product.price_cents * item.quantity for item in cart_items
-        )
-        currency = cart_items[0].product.currency
-
-        order = Order(
-            user_id=user.id,
-            status=OrderStatus.pending.value,
-            total_cents=total_cents,
-            currency=currency,
-            shipping_address=order_create.shipping_address,
-        )
-        session.add(order)
-        session.flush()
-
-        for cart_item in cart_items:
-            product = cart_item.product
-            session.add(
-                OrderItem(
-                    order_id=order.id,
-                    product_id=product.id,
-                    product_name=product.name,
-                    unit_price_cents=product.price_cents,
-                    quantity=cart_item.quantity,
+            line_items.append(
+                _OrderLine(
+                    product=product,
                     size=cart_item.size,
+                    color=cart_item.color or None,
+                    quantity=cart_item.quantity,
                 )
             )
-
-        reference = PaystackService.generate_reference(order.id)
-        order.paystack_reference = reference
-        order.updated_at = datetime.now(timezone.utc)
-        session.add(order)
-        session.commit()
-        session.refresh(order)
 
         db_user = session.exec(select(User).where(User.id == user.id)).first()
         if not db_user:
             raise HTTPException(status_code=404, detail="User not found")
 
-        paystack_data = await PaystackService.initialize_transaction(
+        return await OrderService._initiate_order(
+            user_id=user.id,
             email=db_user.email,
-            amount_cents=total_cents,
-            reference=reference,
-            currency=currency,
-            order_id=order.id,
+            line_items=line_items,
+            shipping_address=order_create.shipping_address,
+            shipping_rate_id=order_create.shipping_rate_id,
+            session=session,
         )
 
-        return CheckoutResponse(
-            order_id=order.id,
-            authorization_url=paystack_data["authorization_url"],
-            reference=paystack_data["reference"],
+    @staticmethod
+    def _validate_delivery_address(address_dict: Optional[dict]) -> dict:
+        """Ensure a guest supplied a complete, shippable delivery address.
+        Returns the normalized address dict. Raises 400 with a friendly message
+        listing what's missing."""
+        if not address_dict:
+            raise HTTPException(
+                status_code=400, detail="A delivery address is required."
+            )
+        try:
+            address = ShippingAddress(**address_dict)
+        except Exception:
+            raise HTTPException(
+                status_code=400,
+                detail="Please provide a complete delivery address (street, city and postal code).",
+            )
+
+        field_labels = {
+            "full_name": "full name",
+            "phone": "phone number",
+            "address1": "street address",
+            "city": "city",
+            "postal_code": "postal code",
+        }
+        missing = [
+            label
+            for field, label in field_labels.items()
+            if not (getattr(address, field) or "").strip()
+        ]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Please provide your {', '.join(missing)}.",
+            )
+
+        # South African postal codes are exactly four digits.
+        if address.country.upper() == "ZA":
+            postal = address.postal_code.strip()
+            if not (postal.isdigit() and len(postal) == 4):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Enter a valid 4-digit South African postal code.",
+                )
+
+        return address.model_dump()
+
+    @staticmethod
+    async def guest_checkout(
+        data: GuestCheckoutCreate,
+        session: Session,
+    ) -> CheckoutResponse:
+        email = data.email.strip().lower()
+        if "@" not in email or "." not in email.split("@")[-1]:
+            raise HTTPException(status_code=400, detail="A valid email is required")
+
+        if not data.items:
+            raise HTTPException(status_code=400, detail="Cart is empty")
+
+        shipping_address = OrderService._validate_delivery_address(
+            data.shipping_address
+        )
+
+        line_items: list[_OrderLine] = []
+        stock_needed: dict[str, int] = {}
+        for item in data.items:
+            product = session.get(Product, item.product_id)
+            if not product or not product.is_active:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Product '{item.product_id}' is not available",
+                )
+            CartService._validate_size(product, item.size)
+            color = CartService._normalize_color(item.color)
+            CartService._validate_color(product, color)
+            key = (
+                f"{product.id}:{variant_key(item.size, color)}"
+                if has_variant_stock(product)
+                else str(product.id)
+            )
+            stock_needed[key] = stock_needed.get(key, 0) + item.quantity
+            available = get_variant_stock(product, item.size, color)
+            if available < stock_needed[key]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Insufficient stock for '{product.name}'",
+                )
+            line_items.append(
+                _OrderLine(
+                    product=product,
+                    size=item.size,
+                    color=color or None,
+                    quantity=item.quantity,
+                )
+            )
+
+        guest = await AuthService.get_or_create_guest_user(
+            email=email,
+            full_name=data.full_name or shipping_address.get("full_name"),
+            session=session,
+        )
+
+        return await OrderService._initiate_order(
+            user_id=guest.id,
+            email=guest.email,
+            line_items=line_items,
+            shipping_address=shipping_address,
+            shipping_rate_id=data.shipping_rate_id,
+            session=session,
         )
 
     @staticmethod
@@ -210,6 +466,45 @@ class OrderService:
             .where(
                 Order.paystack_reference == reference,
                 Order.user_id == user.id,
+            )
+            .options(selectinload(Order.items))
+        ).first()
+        if not order:
+            raise HTTPException(status_code=404, detail="Order not found")
+
+        if order.status == OrderStatus.paid.value:
+            return OrderVerifyResponse(
+                order=OrderService._to_public(order),
+                payment_status="success",
+            )
+
+        paystack_data = await PaystackService.verify_transaction(reference)
+        payment_status = paystack_data.get("status", "failed")
+
+        if payment_status == "success":
+            await OrderService._fulfill_order(order, session)
+            session.refresh(order)
+
+        return OrderVerifyResponse(
+            order=OrderService._to_public(order),
+            payment_status=payment_status,
+        )
+
+    @staticmethod
+    async def guest_verify_payment(
+        reference: str,
+        email: str,
+        session: Session,
+    ) -> OrderVerifyResponse:
+        """Verify a guest order by reference, gated on the email used at
+        checkout so a bare reference can't be used to read someone's order."""
+        email = email.strip().lower()
+        order = session.exec(
+            select(Order)
+            .join(User, User.id == Order.user_id)
+            .where(
+                Order.paystack_reference == reference,
+                func.lower(User.email) == email,
             )
             .options(selectinload(Order.items))
         ).first()
@@ -266,6 +561,82 @@ class OrderService:
             raise HTTPException(status_code=404, detail="Order not found")
 
         await OrderService._fulfill_order(order, session)
+
+    @staticmethod
+    async def apply_shipment_update(event: dict, session: Session) -> None:
+        """Update an order's shipment status from a Bob Go webhook.
+
+        Defensive about payload shape: Bob Go nests data under `data` for some
+        events. Matches an order by tracking reference, shipment id, or the
+        channel_order_reference we send at creation time. Never raises on an
+        unrecognised payload (returns quietly so the webhook is acked)."""
+        data = event.get("data") if isinstance(event.get("data"), dict) else event
+
+        tracking_ref = data.get("tracking_reference") or event.get("tracking_reference")
+        shipment_id = data.get("id") or data.get("shipment_id")
+        order_ref = data.get("channel_order_reference")
+        new_status = (
+            data.get("status")
+            or data.get("tracking_status")
+            or data.get("shipment_status")
+            or event.get("status")
+        )
+
+        order = None
+        if tracking_ref:
+            order = session.exec(
+                select(Order).where(Order.tracking_reference == tracking_ref)
+            ).first()
+        if not order and shipment_id:
+            order = session.exec(
+                select(Order).where(Order.bobgo_shipment_id == str(shipment_id))
+            ).first()
+        if not order and order_ref and str(order_ref).isdigit():
+            order = session.get(Order, int(order_ref))
+
+        if not order:
+            return
+
+        if new_status:
+            order.shipment_status = str(new_status)
+        if tracking_ref and not order.tracking_reference:
+            order.tracking_reference = tracking_ref
+            order.tracking_url = BobGoService.tracking_url(tracking_ref)
+        order.updated_at = datetime.now(timezone.utc)
+        session.add(order)
+        session.commit()
+
+    @staticmethod
+    async def create_shipment(order_id: int, session: Session) -> AdminOrderPublic:
+        row = session.exec(
+            select(Order, User.email)
+            .join(User, User.id == Order.user_id)
+            .where(Order.id == order_id)
+            .options(selectinload(Order.items))
+        ).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Order not found")
+        order, user_email = row
+
+        if order.bobgo_shipment_id:
+            raise HTTPException(
+                status_code=400,
+                detail="A shipment already exists for this order.",
+            )
+
+        shipment = await BobGoService.create_shipment(order, order.items)
+
+        order.bobgo_shipment_id = str(shipment.get("id") or "") or None
+        order.tracking_reference = shipment.get("tracking_reference")
+        order.shipment_status = (
+            shipment.get("status") or shipment.get("submission_status") or None
+        )
+        order.tracking_url = BobGoService.tracking_url(order.tracking_reference)
+        order.updated_at = datetime.now(timezone.utc)
+        session.add(order)
+        session.commit()
+        session.refresh(order)
+        return OrderService._to_admin_public(order, user_email)
 
     @staticmethod
     async def list_admin_orders(

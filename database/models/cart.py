@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 class CartItemBase(SQLModel):
     product_id: int = Field(foreign_key="product.id")
     size: str = Field(default="One Size", max_length=32)
+    color: str = Field(default="", max_length=32)
     quantity: int = Field(default=1, ge=1)
 
 
@@ -23,7 +24,8 @@ class CartItem(CartItemBase, table=True):
             "user_id",
             "product_id",
             "size",
-            name="uq_cart_item_user_product_size",
+            "color",
+            name="uq_cart_item_user_product_size_color",
         ),
     )
 
@@ -39,6 +41,7 @@ class CartItem(CartItemBase, table=True):
 class CartItemCreate(SQLModel):
     product_id: int
     size: str = Field(default="One Size", max_length=32)
+    color: str = Field(default="", max_length=32)
     quantity: int = Field(default=1, ge=1)
 
 

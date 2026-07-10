@@ -17,9 +17,34 @@ from database.models import (
     ProductUpdate,
     ShopProductPublic,
 )
+from services.stock_utils import sync_stock_from_variants, total_stock
 
 
 class ProductService:
+    @staticmethod
+    def effective_price_cents(product: Product) -> int:
+        sale = product.sale_price_cents
+        if sale is not None and sale < product.price_cents:
+            return sale
+        return product.price_cents
+
+    @staticmethod
+    def is_on_sale(product: Product) -> bool:
+        sale = product.sale_price_cents
+        return sale is not None and sale < product.price_cents
+
+    @staticmethod
+    def _validate_sale_price(
+        price_cents: int, sale_price_cents: Optional[int]
+    ) -> None:
+        if sale_price_cents is None:
+            return
+        if sale_price_cents >= price_cents:
+            raise HTTPException(
+                status_code=400,
+                detail="Sale price must be lower than the regular price.",
+            )
+
     @staticmethod
     def _product_load_options():
         return (
@@ -39,14 +64,18 @@ class ProductService:
 
     @staticmethod
     def _to_shop_public(product: Product) -> ShopProductPublic:
+        on_sale = ProductService.is_on_sale(product)
         return ShopProductPublic(
             id=product.id,
             slug=product.slug,
             name=product.name,
             price_cents=product.price_cents,
+            sale_price_cents=product.sale_price_cents if on_sale else None,
+            effective_price_cents=ProductService.effective_price_cents(product),
+            is_on_sale=on_sale,
             currency=product.currency,
             category=product.category.name if product.category else None,
-            color=product.color,
+            colors=product.colors or [],
             badge=product.badge,
             description=product.description,
             details=product.details or [],
@@ -56,7 +85,8 @@ class ProductService:
             images=[
                 ProductImagePublic(**image.model_dump()) for image in product.images
             ],
-            stock=product.stock,
+            stock=total_stock(product),
+            variant_stock=dict(product.variant_stock or {}),
             is_active=product.is_active,
         )
 
@@ -92,6 +122,9 @@ class ProductService:
     @staticmethod
     async def create_product(product: ProductCreate, session: Session):
         ProductService._validate_badge(product.badge)
+        ProductService._validate_sale_price(
+            product.price_cents, product.sale_price_cents
+        )
         existing_product = session.exec(
             select(Product).where(
                 (Product.name == product.name) | (Product.slug == product.slug)
@@ -102,6 +135,7 @@ class ProductService:
 
         product_data = product.model_dump(exclude={"images"})
         db_product = Product(**product_data)
+        sync_stock_from_variants(db_product)
         session.add(db_product)
         session.flush()
 
@@ -132,7 +166,7 @@ class ProductService:
     async def get_product_by_slug(slug: str, session: Session) -> ShopProductPublic:
         product = session.exec(
             select(Product)
-            .where(Product.slug == slug)
+            .where(Product.slug == slug, Product.is_active == True)  # noqa: E712
             .options(*ProductService._product_load_options())
         ).first()
         if not product:
@@ -143,7 +177,7 @@ class ProductService:
     async def get_shop_product(product_id: int, session: Session) -> ShopProductPublic:
         product = session.exec(
             select(Product)
-            .where(Product.id == product_id)
+            .where(Product.id == product_id, Product.is_active == True)  # noqa: E712
             .options(*ProductService._product_load_options())
         ).first()
         if not product:
@@ -158,6 +192,7 @@ class ProductService:
         search: Optional[str] = None,
         sort: Literal["featured", "price_asc", "price_desc"] = "featured",
         is_active: bool = True,
+        on_sale: Optional[bool] = None,
     ) -> list[ShopProductPublic]:
         statement = (
             select(Product)
@@ -189,7 +224,14 @@ class ProductService:
             statement = statement.order_by(Product.created_at.desc())
 
         products = session.exec(statement).all()
-        return [ProductService._to_shop_public(product) for product in products]
+        shop_products = [
+            ProductService._to_shop_public(product) for product in products
+        ]
+        if on_sale is True:
+            return [product for product in shop_products if product.is_on_sale]
+        if on_sale is False:
+            return [product for product in shop_products if not product.is_on_sale]
+        return shop_products
 
     @staticmethod
     async def get_products(session: Session):
@@ -213,18 +255,31 @@ class ProductService:
         update_data = product_update.model_dump(
             exclude_unset=True, exclude={"images"}
         )
+        next_price = update_data.get("price_cents", db_product.price_cents)
+        next_sale = (
+            update_data["sale_price_cents"]
+            if "sale_price_cents" in update_data
+            else db_product.sale_price_cents
+        )
+        ProductService._validate_sale_price(next_price, next_sale)
+
         for key, value in update_data.items():
             setattr(db_product, key, value)
+
+        if "variant_stock" in update_data:
+            sync_stock_from_variants(db_product)
 
         db_product.updated_at = datetime.now(timezone.utc)
 
         if product_update.images is not None:
-            for image in db_product.images:
-                session.delete(image)
-            session.flush()
-            ProductService._add_images(
-                session, db_product.id, product_update.images
-            )
+            # Replace via the relationship so delete-orphan stays consistent.
+            # session.delete() on collection members leaves deleted instances
+            # attached and breaks the subsequent session.add(db_product).
+            db_product.images.clear()
+            for image_data in product_update.images:
+                db_product.images.append(
+                    ProductImage(**image_data.model_dump())
+                )
 
         session.add(db_product)
         session.commit()

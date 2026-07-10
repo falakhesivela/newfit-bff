@@ -24,6 +24,7 @@ class OrderItemBase(SQLModel):
     unit_price_cents: int = Field(ge=0)
     quantity: int = Field(ge=1)
     size: str = Field(default="One Size", max_length=32)
+    color: Optional[str] = Field(default=None, max_length=32)
 
 
 class OrderItem(OrderItemBase, table=True):
@@ -46,6 +47,7 @@ class OrderBase(SQLModel):
     shipping_cents: int = Field(default=0, ge=0)
     shipping_service_code: Optional[str] = Field(default=None, max_length=100)
     shipping_service_name: Optional[str] = Field(default=None, max_length=255)
+    shipping_provider: Optional[str] = Field(default=None, max_length=100)
 
 
 class Order(OrderBase, table=True):
@@ -78,6 +80,31 @@ class Order(OrderBase, table=True):
 
 class OrderCreate(SQLModel):
     shipping_address: Optional[dict] = None
+    # Unique rate id from GET /shipping/rates (provider:service_code).
+    shipping_rate_id: Optional[str] = None
+
+
+class GuestCartItemInput(SQLModel):
+    """A single line a guest wants to buy. Prices are never taken from the
+    client — only product_id/size/quantity are trusted; the server looks up the
+    price and stock from the product record."""
+
+    product_id: int
+    size: str = Field(default="One Size", max_length=32)
+    color: Optional[str] = Field(default=None, max_length=32)
+    quantity: int = Field(ge=1)
+
+
+class GuestCheckoutCreate(SQLModel):
+    """Checkout payload for a shopper who is not logged in. The order is
+    attached to a passwordless 'shadow' user keyed by this email so that all
+    existing user-scoped order/admin plumbing keeps working."""
+
+    email: str = Field(max_length=255)
+    full_name: Optional[str] = Field(default=None, max_length=255)
+    shipping_address: Optional[dict] = None
+    shipping_rate_id: Optional[str] = None
+    items: list[GuestCartItemInput] = Field(default_factory=list)
 
 
 class OrderPublic(OrderBase):

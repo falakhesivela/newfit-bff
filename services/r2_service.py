@@ -117,3 +117,29 @@ class R2Service:
             public_url=public_url,
             key=key,
         )
+
+    @staticmethod
+    def get_object(key: str) -> tuple[bytes, str]:
+        """Fetch an object from R2. Returns (body, content_type)."""
+        from botocore.exceptions import ClientError
+
+        normalized = key.lstrip("/")
+        if not normalized or ".." in normalized.split("/"):
+            raise HTTPException(status_code=400, detail="Invalid object key")
+
+        settings = R2Service._settings()
+        client = R2Service._client()
+        try:
+            response = client.get_object(Bucket=settings["bucket"], Key=normalized)
+        except ClientError as exc:
+            error_code = exc.response.get("Error", {}).get("Code", "")
+            if error_code in {"404", "NoSuchKey", "NotFound"}:
+                raise HTTPException(status_code=404, detail="Object not found") from exc
+            raise HTTPException(
+                status_code=502,
+                detail="Failed to fetch object from storage",
+            ) from exc
+
+        body = response["Body"].read()
+        content_type = response.get("ContentType") or "application/octet-stream"
+        return body, content_type

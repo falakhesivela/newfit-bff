@@ -5,11 +5,13 @@ from routes.auth import router as auth_router
 from routes.product import router as product_router
 from routes.category import router as category_router
 from routes.cart import router as cart_router
+from routes.wishlist import router as wishlist_router
 from routes.order import router as order_router
 from routes.webhooks import router as webhooks_router
 from routes.uploads import router as uploads_router
 from routes.admin import router as admin_router
 from routes.shipping import router as shipping_router
+from routes.promotion import router as promotion_router
 from fastapi.middleware.cors import CORSMiddleware
 
 
@@ -24,11 +26,13 @@ app.include_router(auth_router)
 app.include_router(product_router)
 app.include_router(category_router)
 app.include_router(cart_router)
+app.include_router(wishlist_router)
 app.include_router(order_router)
 app.include_router(webhooks_router)
 app.include_router(uploads_router)
 app.include_router(admin_router)
 app.include_router(shipping_router)
+app.include_router(promotion_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 from database.models import User, UserCreate, UserPublic
 from sqlmodel import Session, select
@@ -20,24 +21,71 @@ class AuthService:
         user = session.exec(select(User).where(User.email == email)).first()
         if not user:
             raise HTTPException(status_code=401, detail="Invalid credentials")
+        # A guest ("shadow") account has no password set and cannot be logged
+        # into until it is claimed via registration.
+        if not user.hashed_password:
+            raise HTTPException(status_code=401, detail="Invalid credentials")
         if not verify_password(password, user.hashed_password):
             raise HTTPException(status_code=401, detail="Invalid credentials")
 
         return UserPublic(**user.model_dump())
 
     @staticmethod
+    async def get_or_create_guest_user(
+        email: str, full_name: Optional[str], session: Session
+    ) -> User:
+        """Find-or-create a passwordless user for a guest checkout. If a real
+        (or previous guest) account already uses this email, the order simply
+        attaches to it so order history is preserved when they log in later."""
+        email = email.strip().lower()
+        user = session.exec(select(User).where(User.email == email)).first()
+        if user:
+            if full_name and not user.full_name:
+                user.full_name = full_name
+                session.add(user)
+                session.commit()
+                session.refresh(user)
+            return user
+
+        user = User(
+            email=email,
+            full_name=full_name,
+            is_admin=False,
+            is_active=True,
+            hashed_password="",
+        )
+        session.add(user)
+        session.commit()
+        session.refresh(user)
+        return user
+
+    @staticmethod
     async def create_user(user_create: UserCreate, session: Session):
+        try:
+            hashed_password = hash_password(user_create.password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         existing_user = session.exec(
             select(User).where(User.email == user_create.email)
         ).first()
 
         if existing_user:
-            raise HTTPException(status_code=400, detail="User already exists")
+            # Allow claiming a passwordless guest account created at checkout:
+            # set the password and (optionally) name instead of erroring, so the
+            # shopper inherits their guest order history.
+            if existing_user.hashed_password:
+                raise HTTPException(status_code=400, detail="User already exists")
 
-        try:
-            hashed_password = hash_password(user_create.password)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            existing_user.hashed_password = hashed_password
+            if user_create.full_name:
+                existing_user.full_name = user_create.full_name
+            existing_user.is_active = True
+            session.add(existing_user)
+            session.commit()
+            session.refresh(existing_user)
+            return UserPublic(**existing_user.model_dump())
+
         user_dict = user_create.model_dump(exclude={"password"})
         user_dict["is_admin"] = False
         user = User(**user_dict, hashed_password=hashed_password)

@@ -1,10 +1,16 @@
+from types import SimpleNamespace
+
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import selectinload
 from sqlmodel import Session, select
 
 from database.models import Product
 from database.models.cart import CartItem
-from database.models.shipping import RateRequest, ShippingRate
+from database.models.shipping import (
+    GuestRateRequest,
+    RateRequest,
+    ShippingRate,
+)
 from database.models.user import UserPublic
 from database.session import get_session
 from dependencies.user import get_active_user
@@ -40,4 +46,31 @@ async def get_rates(
 
     return await BobGoService.get_rates(
         destination=body.destination, items=valid_items
+    )
+
+
+@router.post("/guest/rates", response_model=list[ShippingRate])
+async def get_guest_rates(
+    body: GuestRateRequest,
+    session: Session = Depends(get_session),
+):
+    """Rate quote for a not-logged-in shopper: items come from the request body
+    rather than a server cart. Product weights/dimensions are still looked up
+    server-side so parcels can't be spoofed."""
+    if not BobGoService.is_configured():
+        return []
+
+    line_items = []
+    for item in body.items:
+        product = session.get(Product, item.product_id)
+        if product and product.is_active:
+            line_items.append(
+                SimpleNamespace(product=product, quantity=item.quantity)
+            )
+
+    if not line_items:
+        return []
+
+    return await BobGoService.get_rates(
+        destination=body.destination, items=line_items
     )

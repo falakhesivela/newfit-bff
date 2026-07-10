@@ -88,3 +88,12 @@ async def update_admin_order_status(
     return await OrderService.update_order_status(
         order_id=order_id, status=body.status, session=session
     )
+
+
+@router.post("/orders/{order_id}/shipment", response_model=AdminOrderPublic)
+async def create_admin_shipment(
+    order_id: int,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(require_admin),
+):
+    return await OrderService.create_shipment(order_id=order_id, session=session)

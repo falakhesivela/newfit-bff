@@ -15,6 +15,7 @@ from database.models import (  # noqa: F401
     CartItem,
     Order,
     OrderItem,
+    Promotion,
 )
 
 load_dotenv()

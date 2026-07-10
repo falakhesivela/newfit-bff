@@ -7,6 +7,7 @@ which mirrors the platform's API. Endpoint paths for the Bearer-key REST API
 against the sandbox and adjusted in one place.
 """
 
+import asyncio
 import hashlib
 import hmac
 import os
@@ -20,12 +21,12 @@ from database.models.shipping import ShippingAddress, ShippingRate
 
 load_dotenv()
 
-# Default to production; point BOBGO_BASE_URL at https://sandbox.bobgo.co.za for testing.
+# Production API host. The sandbox host is https://api.sandbox.bobgo.co.za and is
+# selected by pointing BOBGO_BASE_URL at it (the sandbox API key only works there).
 DEFAULT_BASE_URL = "https://api.bobgo.co.za"
 
-# Paths (confirmed from the plugin for rates/tracking; shipments to be verified
-# against the sandbox REST API and adjusted here if needed).
-RATES_PATH = "/rates-at-checkout"
+# Paths confirmed against the sandbox REST API.
+RATES_PATH = "/rates"
 SHIPMENTS_PATH = "/shipments"
 TRACKING_PATH = "/tracking"
 
@@ -53,6 +54,13 @@ class BobGoService:
         return os.getenv("BOBGO_CHANNEL_IDENTIFIER") or None
 
     @staticmethod
+    def tracking_url(tracking_reference: Optional[str]) -> Optional[str]:
+        if not tracking_reference:
+            return None
+        base = os.getenv("BOBGO_TRACKING_URL_BASE", "https://track.bobgo.co.za").rstrip("/")
+        return f"{base}/{tracking_reference}"
+
+    @staticmethod
     def _headers() -> dict[str, str]:
         return {
             "Authorization": f"Bearer {BobGoService._api_key()}",
@@ -68,66 +76,90 @@ class BobGoService:
 
     @staticmethod
     def _origin_address() -> dict:
-        """Collection address, configured via env (the store's warehouse)."""
+        """Collection address (the store's warehouse), configured via env, in
+        the Bob Go address shape."""
         return {
             "company": os.getenv("BOBGO_ORIGIN_COMPANY", ""),
-            "address1": os.getenv("BOBGO_ORIGIN_ADDRESS1", ""),
-            "address2": os.getenv("BOBGO_ORIGIN_ADDRESS2", ""),
+            "street_address": os.getenv("BOBGO_ORIGIN_ADDRESS1", ""),
+            "local_area": os.getenv("BOBGO_ORIGIN_LOCAL_AREA", "")
+            or os.getenv("BOBGO_ORIGIN_CITY", ""),
             "city": os.getenv("BOBGO_ORIGIN_CITY", ""),
-            "province": os.getenv("BOBGO_ORIGIN_PROVINCE", ""),
-            "postal_code": os.getenv("BOBGO_ORIGIN_POSTAL_CODE", ""),
+            "zone": os.getenv("BOBGO_ORIGIN_PROVINCE", ""),
+            "code": os.getenv("BOBGO_ORIGIN_POSTAL_CODE", ""),
             "country": os.getenv("BOBGO_ORIGIN_COUNTRY", "ZA"),
         }
 
     @staticmethod
-    def _format_address(address: ShippingAddress) -> dict:
+    def _delivery_address(address: ShippingAddress) -> dict:
         return {
             "company": None,
-            "address1": address.address1,
-            "address2": address.address2,
-            "address3": None,
+            "street_address": address.address1,
+            "local_area": address.suburb or address.address2 or address.city,
             "city": address.city,
-            "province": address.province or "",
-            "postal_code": address.postal_code,
+            "zone": address.province or "",
+            "code": address.postal_code,
             "country": address.country,
         }
 
     @staticmethod
-    def _format_items(items: list) -> list[dict]:
-        """Format cart/order items into Bob Go rate items.
+    def _build_parcels(items: list) -> tuple[list[dict], int]:
+        """Combine cart/order items into a single parcel (typical for apparel):
+        summed weight, largest dimensions, and the total declared value.
 
-        Each item is expected to expose ``product`` (with parcel fields),
-        ``quantity`` and a name/price. Falls back to configured default parcel
-        dimensions when a product has none set.
+        Returns (parcels, declared_value_rand).
         """
         default_grams = BobGoService._int_env("BOBGO_DEFAULT_WEIGHT_GRAMS", 500)
         default_len = BobGoService._int_env("BOBGO_DEFAULT_LENGTH_CM", 30)
         default_wid = BobGoService._int_env("BOBGO_DEFAULT_WIDTH_CM", 20)
         default_hei = BobGoService._int_env("BOBGO_DEFAULT_HEIGHT_CM", 10)
 
-        formatted = []
+        total_grams = 0
+        max_l = max_w = max_h = 0
+        declared_cents = 0
         for item in items:
             product = getattr(item, "product", None)
-            name = getattr(product, "name", None) or getattr(item, "product_name", "Item")
-            price_cents = (
-                getattr(product, "price_cents", None)
-                or getattr(item, "unit_price_cents", 0)
-            )
-            formatted.append(
-                {
-                    "name": name,
-                    "quantity": int(getattr(item, "quantity", 1)),
-                    "price": int(price_cents),
-                    "grams": int(getattr(product, "weight_grams", None) or default_grams),
-                    "length": int(getattr(product, "length_cm", None) or default_len),
-                    "width": int(getattr(product, "width_cm", None) or default_wid),
-                    "height": int(getattr(product, "height_cm", None) or default_hei),
-                    "requires_shipping": True,
-                }
-            )
-        return formatted
+            qty = int(getattr(item, "quantity", 1))
+            grams = int(getattr(product, "weight_grams", None) or default_grams)
+            total_grams += grams * qty
+            max_l = max(max_l, int(getattr(product, "length_cm", None) or default_len))
+            max_w = max(max_w, int(getattr(product, "width_cm", None) or default_wid))
+            max_h = max(max_h, int(getattr(product, "height_cm", None) or default_hei))
+            list_price = getattr(product, "price_cents", None)
+            sale_price = getattr(product, "sale_price_cents", None)
+            if (
+                list_price is not None
+                and sale_price is not None
+                and sale_price < list_price
+            ):
+                price_cents = int(sale_price)
+            else:
+                price_cents = int(
+                    list_price
+                    if list_price is not None
+                    else getattr(item, "unit_price_cents", 0)
+                )
+            declared_cents += price_cents * qty
+
+        weight_kg = round(total_grams / 1000.0, 3) or (default_grams / 1000.0)
+        parcels = [
+            {
+                "parcel_description": "Order",
+                "submitted_length_cm": max_l or default_len,
+                "submitted_width_cm": max_w or default_wid,
+                "submitted_height_cm": max_h or default_hei,
+                "submitted_weight_kg": weight_kg,
+            }
+        ]
+        return parcels, round(declared_cents / 100)
 
     # --- rates ------------------------------------------------------------
+    @staticmethod
+    def _has_pending(rate_request: dict) -> bool:
+        return any(
+            p.get("status") == "pending"
+            for p in rate_request.get("provider_rate_requests", []) or []
+        )
+
     @staticmethod
     async def get_rates(
         destination: ShippingAddress, items: list
@@ -135,73 +167,115 @@ class BobGoService:
         if not items:
             return []
 
+        parcels, declared_value = BobGoService._build_parcels(items)
         payload = {
-            "identifier": BobGoService._channel(),
-            "rate": {
-                "origin": BobGoService._origin_address(),
-                "destination": BobGoService._format_address(destination),
-                "currency": "ZAR",
-                "locale": "en",
-                "items": BobGoService._format_items(items),
-            },
+            "collection_address": BobGoService._origin_address(),
+            "delivery_address": BobGoService._delivery_address(destination),
+            "parcels": parcels,
+            "declared_value": declared_value,
         }
+        url = f"{BobGoService.base_url()}{RATES_PATH}"
+        headers = BobGoService._headers()
 
         async with httpx.AsyncClient() as client:
             response = await client.post(
-                f"{BobGoService.base_url()}{RATES_PATH}",
-                json=payload,
-                headers=BobGoService._headers(),
-                timeout=20.0,
+                url, json=payload, headers=headers, timeout=25.0
             )
+            if response.status_code >= 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Unable to fetch shipping rates from Bob Go",
+                )
+            rate_request = response.json()
+            rate_id = rate_request.get("id")
 
-        if response.status_code >= 400:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to fetch shipping rates from Bob Go",
-            )
+            # Providers resolve asynchronously; poll until none are pending.
+            for _ in range(5):
+                if not BobGoService._has_pending(rate_request):
+                    break
+                await asyncio.sleep(1.0)
+                poll = await client.get(
+                    url, params={"id": rate_id}, headers=headers, timeout=20.0
+                )
+                if poll.status_code >= 400:
+                    break
+                requests = poll.json().get("rate_requests") or []
+                if requests:
+                    rate_request = requests[0]
 
-        body = response.json()
-        rates = body.get("rates", []) if isinstance(body, dict) else []
-        return [
-            ShippingRate(
-                service_code=rate.get("service_code", ""),
-                service_name=rate.get("service_name", "Shipping"),
-                price_cents=int(rate.get("total_price", 0)),
-                description=rate.get("description"),
-                min_delivery_date=rate.get("min_delivery_date"),
-                max_delivery_date=rate.get("max_delivery_date"),
-            )
-            for rate in rates
-        ]
+        return BobGoService._parse_rates(rate_request)
+
+    @staticmethod
+    def _parse_rates(body: dict) -> list[ShippingRate]:
+        """Flatten provider_rate_requests[].responses[] into ShippingRate list."""
+        rates: list[ShippingRate] = []
+        for provider in body.get("provider_rate_requests", []) or []:
+            provider_name = provider.get("provider_name", "")
+            provider_slug = provider.get("provider_slug", "")
+            if provider.get("status") != "success":
+                continue
+            for resp in provider.get("responses", []) or []:
+                service_level = resp.get("service_level", {}) or {}
+                code = resp.get("service_level_code", "")
+                name = service_level.get("name") or code
+                label = f"{provider_name} — {name}".strip(" —") if provider_name else name
+                rates.append(
+                    ShippingRate(
+                        id=f"{provider_slug}:{code}",
+                        provider_slug=provider_slug,
+                        service_code=code,
+                        service_name=label,
+                        price_cents=round(float(resp.get("rate_amount", 0)) * 100),
+                        description=service_level.get("description"),
+                    )
+                )
+        rates.sort(key=lambda r: r.price_cents)
+        return rates
 
     # --- shipments --------------------------------------------------------
     @staticmethod
-    async def create_shipment(order, items: list) -> dict:
-        """Submit a shipment to Bob Go for an order.
+    def _delivery_address_from_dict(address: dict) -> dict:
+        return {
+            "company": address.get("company"),
+            "street_address": address.get("address1") or address.get("line1") or "",
+            "local_area": address.get("suburb")
+            or address.get("address2")
+            or address.get("city", ""),
+            "city": address.get("city", ""),
+            "zone": address.get("province", ""),
+            "code": address.get("postal_code", ""),
+            "country": address.get("country", "ZA"),
+        }
 
-        NOTE: request/response schema for the Bearer-key shipments endpoint is
-        finalised against the sandbox. Returns the raw Bob Go shipment payload.
-        """
+    @staticmethod
+    async def create_shipment(order, items: list) -> dict:
+        """Submit a shipment to Bob Go for an order. Schema verified against the
+        sandbox. Returns the raw shipment payload (incl. id + tracking_reference)."""
+        if not order.shipping_provider or not order.shipping_service_code:
+            raise HTTPException(
+                status_code=400,
+                detail="Order has no selected shipping service; cannot create a shipment.",
+            )
+
         address = order.shipping_address or {}
+        parcels, declared_value = BobGoService._build_parcels(items)
         payload = {
-            "collection_address": BobGoService._origin_address(),
-            "delivery_address": {
-                "company": None,
-                "address1": address.get("address1"),
-                "address2": address.get("address2"),
-                "city": address.get("city"),
-                "province": address.get("province", ""),
-                "postal_code": address.get("postal_code"),
-                "country": address.get("country", "ZA"),
-            },
-            "delivery_contact": {
-                "name": address.get("full_name"),
-                "phone": address.get("phone"),
-                "email": address.get("email"),
-            },
+            "provider_slug": order.shipping_provider,
             "service_level_code": order.shipping_service_code,
+            "collection_address": BobGoService._origin_address(),
+            "delivery_address": BobGoService._delivery_address_from_dict(address),
+            "parcels": parcels,
+            "declared_value": declared_value,
+            "collection_contact_name": os.getenv("BOBGO_COLLECTION_CONTACT_NAME")
+            or os.getenv("BOBGO_ORIGIN_COMPANY", "Store"),
+            "collection_contact_mobile_number": os.getenv(
+                "BOBGO_COLLECTION_CONTACT_MOBILE", ""
+            ),
+            "collection_contact_email": os.getenv("BOBGO_COLLECTION_CONTACT_EMAIL", ""),
+            "delivery_contact_name": address.get("full_name") or "Customer",
+            "delivery_contact_mobile_number": address.get("phone") or "",
+            "delivery_contact_email": address.get("email") or "",
             "channel_order_reference": str(order.id),
-            "items": BobGoService._format_items(items),
         }
 
         async with httpx.AsyncClient() as client:

@@ -44,20 +44,34 @@ rebuild: ## Rebuild images from scratch (no cache) and start
 # --- Database migrations (Alembic) --------------------------------------------
 
 migrate: ## Apply all pending migrations (upgrade head)
-	uv run alembic upgrade head
+	@if $(COMPOSE) ps --status running -q api 2>/dev/null | grep -q .; then \
+		$(COMPOSE) exec -T api uv run alembic upgrade head; \
+	elif $(COMPOSE) ps --status running -q db 2>/dev/null | grep -q .; then \
+		$(COMPOSE) run --rm --no-deps api uv run alembic upgrade head; \
+	else \
+		uv run alembic upgrade head; \
+	fi
 
 migration: ## Autogenerate a migration: make migration m="describe change"
 	@test -n "$(m)" || { echo 'Usage: make migration m="describe change"'; exit 1; }
 	uv run alembic revision --autogenerate -m "$(m)"
 
 downgrade: ## Roll back the most recent migration
-	uv run alembic downgrade -1
+	@if $(COMPOSE) ps --status running -q api 2>/dev/null | grep -q .; then \
+		$(COMPOSE) exec -T api uv run alembic downgrade -1; \
+	else \
+		uv run alembic downgrade -1; \
+	fi
 
 db-history: ## Show the migration history
 	uv run alembic history
 
 db-current: ## Show the currently applied revision
-	uv run alembic current
+	@if $(COMPOSE) ps --status running -q api 2>/dev/null | grep -q .; then \
+		$(COMPOSE) exec -T api uv run alembic current; \
+	else \
+		uv run alembic current; \
+	fi
 
 # --- Seeding ------------------------------------------------------------------
 

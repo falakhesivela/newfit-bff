@@ -28,6 +28,7 @@ async def list_products(
     search: Optional[str] = Query(default=None),
     sort: Literal["featured", "price_asc", "price_desc"] = Query(default="featured"),
     is_active: bool = Query(default=True),
+    on_sale: Optional[bool] = Query(default=None),
 ):
     return await ProductService.list_products(
         session=session,
@@ -35,6 +36,7 @@ async def list_products(
         search=search,
         sort=sort,
         is_active=is_active,
+        on_sale=on_sale,
     )
 
 
