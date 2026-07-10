@@ -3,15 +3,33 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from sqlmodel import Session
 
-from database.models import AdminOrderPublic, OrderStatus, OrderStatusUpdate, ProductPublic
+from database.models import (
+    AdminOrderPublic,
+    AdminStats,
+    OrderStatus,
+    OrderStatusUpdate,
+    ProductPublic,
+)
 from database.models.user import UserAdminUpdate, UserPublic
 from database.session import get_session
 from dependencies.user import require_admin
 from services.order_service import OrderService
 from services.product_service import ProductService
+from services.stats_service import StatsService
 from services.user_service import UserService
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+
+
+@router.get("/stats", response_model=AdminStats)
+async def get_admin_stats(
+    session: Session = Depends(get_session),
+    low_stock_threshold: int = Query(default=5, ge=0, le=1000),
+    current_user: UserPublic = Depends(require_admin),
+):
+    return await StatsService.get_admin_stats(
+        session=session, low_stock_threshold=low_stock_threshold
+    )
 
 
 @router.get("/users", response_model=list[UserPublic])

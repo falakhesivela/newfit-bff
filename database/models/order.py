@@ -138,3 +138,8 @@ class AdminOrderPublic(OrderPublic):
 
 class OrderStatusUpdate(SQLModel):
     status: OrderStatus
+
+
+class AdminOrderListResponse(SQLModel):
+    items: list[AdminOrderPublic] = []
+    total: int = 0
