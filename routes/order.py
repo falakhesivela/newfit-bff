@@ -13,10 +13,15 @@ from database.models import (
     OrderStatusUpdate,
     OrderVerifyResponse,
 )
+from database.models.return_request import (
+    ReturnRequestCreate,
+    ReturnRequestPublic,
+)
 from database.models.user import UserPublic
 from database.session import get_session
 from dependencies.user import get_active_user
 from services.order_service import OrderService
+from services.return_service import ReturnService
 
 router = APIRouter(prefix="/orders", tags=["orders"])
 
@@ -77,5 +82,39 @@ async def get_order(
     current_user: UserPublic = Depends(get_active_user),
 ):
     return await OrderService.get_order(
+        user=current_user, order_id=order_id, session=session
+    )
+
+
+@router.post("/{order_id}/cancel", response_model=OrderPublic)
+async def cancel_order(
+    order_id: int,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(get_active_user),
+):
+    return await OrderService.cancel_order(
+        user=current_user, order_id=order_id, session=session
+    )
+
+
+@router.post("/{order_id}/return", response_model=ReturnRequestPublic)
+async def create_return_request(
+    order_id: int,
+    body: ReturnRequestCreate,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(get_active_user),
+):
+    return await ReturnService.create_request(
+        user=current_user, order_id=order_id, data=body, session=session
+    )
+
+
+@router.get("/{order_id}/return", response_model=Optional[ReturnRequestPublic])
+async def get_return_request(
+    order_id: int,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(get_active_user),
+):
+    return await ReturnService.get_request_for_order(
         user=current_user, order_id=order_id, session=session
     )

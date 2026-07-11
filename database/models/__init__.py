@@ -92,6 +92,22 @@ from database.models.stats import (
     RevenueStats,
     TopProduct,
 )
+from database.models.address import (
+    UserAddress,
+    UserAddressBase,
+    UserAddressCreate,
+    UserAddressPublic,
+    UserAddressUpdate,
+)
+from database.models.return_request import (
+    AdminReturnListResponse,
+    AdminReturnRequestPublic,
+    ReturnRequest,
+    ReturnRequestCreate,
+    ReturnRequestPublic,
+    ReturnRequestUpdate,
+    ReturnStatus,
+)
 from database.models.order import (
     AdminCustomerDetail,
     AdminOrderListResponse,
@@ -172,6 +188,18 @@ __all__ = [
     "OrderStatus",
     "OrderStatusUpdate",
     "OrderVerifyResponse",
+    "UserAddress",
+    "UserAddressBase",
+    "UserAddressCreate",
+    "UserAddressPublic",
+    "UserAddressUpdate",
+    "AdminReturnListResponse",
+    "AdminReturnRequestPublic",
+    "ReturnRequest",
+    "ReturnRequestCreate",
+    "ReturnRequestPublic",
+    "ReturnRequestUpdate",
+    "ReturnStatus",
     "RateRequest",
     "ShippingAddress",
     "ShippingRate",

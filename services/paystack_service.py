@@ -97,6 +97,24 @@ class PaystackService:
         return body["data"]
 
     @staticmethod
+    async def refund_transaction(reference: str) -> dict:
+        """Refund the full amount of a successful transaction."""
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"{PAYSTACK_BASE_URL}/refund",
+                json={"transaction": reference},
+                headers=PaystackService._headers(),
+                timeout=30.0,
+            )
+
+        body = response.json()
+        if response.status_code >= 400 or not body.get("status"):
+            message = body.get("message", "Paystack refund failed")
+            raise HTTPException(status_code=502, detail=message)
+
+        return body["data"]
+
+    @staticmethod
     def verify_webhook_signature(payload: bytes, signature: str | None) -> bool:
         if not signature:
             return False

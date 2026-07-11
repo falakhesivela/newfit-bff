@@ -20,11 +20,19 @@ from database.models import (
     OrderStatusUpdate,
     ProductPublic,
 )
+from database.models import NewsletterSubscriber
+from database.models.return_request import (
+    AdminReturnListResponse,
+    AdminReturnRequestPublic,
+    ReturnRequestUpdate,
+    ReturnStatus,
+)
 from database.models.user import UserAdminUpdate, UserPublic
 from database.session import get_session
 from dependencies.user import require_admin
 from services.discount_service import DiscountService
 from services.order_service import OrderService
+from services.return_service import ReturnService
 from services.review_service import ReviewService
 from services.product_service import ProductService
 from services.stats_service import StatsService
@@ -365,6 +373,65 @@ async def resend_order_confirmation(
         order_id=order_id, session=session
     )
     return {"sent": sent}
+
+
+@router.get("/returns", response_model=AdminReturnListResponse)
+async def list_admin_returns(
+    session: Session = Depends(get_session),
+    status: Optional[ReturnStatus] = Query(default=None),
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current_user: UserPublic = Depends(require_admin),
+):
+    return await ReturnService.list_admin_requests(
+        session=session,
+        status=status.value if status else None,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.patch("/returns/{return_id}", response_model=AdminReturnRequestPublic)
+async def update_admin_return(
+    return_id: int,
+    body: ReturnRequestUpdate,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(require_admin),
+):
+    return await ReturnService.update_request(
+        request_id=return_id, update=body, session=session
+    )
+
+
+@router.get("/newsletter", response_model=list[NewsletterSubscriber])
+async def list_newsletter_subscribers(
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(require_admin),
+):
+    from sqlmodel import select
+
+    return session.exec(
+        select(NewsletterSubscriber).order_by(NewsletterSubscriber.created_at.desc())
+    ).all()
+
+
+@router.get("/export/newsletter.csv")
+async def export_newsletter_csv(
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(require_admin),
+):
+    """Subscriber list export for use in a mailing tool."""
+    from sqlmodel import select
+
+    subscribers = session.exec(
+        select(NewsletterSubscriber).order_by(NewsletterSubscriber.created_at.asc())
+    ).all()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    return _csv_response(
+        [[s.email, s.created_at.isoformat()] for s in subscribers],
+        ["email", "subscribed_at"],
+        f"newsletter-{stamp}.csv",
+    )
 
 
 @router.post("/orders/{order_id}/shipment", response_model=AdminOrderPublic)

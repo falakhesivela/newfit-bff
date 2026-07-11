@@ -15,6 +15,7 @@ from routes.promotion import router as promotion_router
 from routes.discount import router as discount_router
 from routes.review import router as review_router
 from routes.newsletter import router as newsletter_router
+from routes.address import router as address_router
 from fastapi.middleware.cors import CORSMiddleware
 
 
@@ -39,6 +40,7 @@ app.include_router(promotion_router)
 app.include_router(discount_router)
 app.include_router(review_router)
 app.include_router(newsletter_router)
+app.include_router(address_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

@@ -20,6 +20,7 @@ class OrderCountStats(SQLModel):
     shipped: int = 0
     delivered: int = 0
     cancelled: int = 0
+    refunded: int = 0
 
 
 class CustomerStats(SQLModel):

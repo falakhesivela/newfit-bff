@@ -63,6 +63,7 @@ class StatsService:
             shipped=status_counts.get("shipped", 0),
             delivered=status_counts.get("delivered", 0),
             cancelled=status_counts.get("cancelled", 0),
+            refunded=status_counts.get("refunded", 0),
         )
 
         customers = CustomerStats(

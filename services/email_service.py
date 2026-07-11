@@ -179,3 +179,73 @@ class EmailService:
 </div>"""
 
         return await EmailService.send(to=to, subject=subject, text=text, html=html)
+
+    # --- order lifecycle notifications -----------------------------------
+    @staticmethod
+    def _lifecycle_html(heading: str, lines: list[str], link: Optional[tuple[str, str]] = None) -> str:
+        paragraphs = "".join(
+            f'<p style="color:#444;margin:0 0 12px">{line}</p>' for line in lines
+        )
+        link_html = (
+            f'<p style="margin:20px 0"><a href="{link[1]}" style="color:#1a1a1a">{link[0]} →</a></p>'
+            if link
+            else ""
+        )
+        return f"""\
+<div style="font-family:Helvetica,Arial,sans-serif;max-width:560px;margin:0 auto;color:#1a1a1a">
+  <h1 style="font-size:22px;margin:0 0 16px">{heading}</h1>
+  {paragraphs}
+  {link_html}
+</div>"""
+
+    @staticmethod
+    async def send_order_shipped(*, to: str, order) -> bool:
+        subject = f"Your NewFit order #{order.id} has shipped"
+        lines = [
+            f"Good news — order #{order.id} is on its way.",
+        ]
+        if order.shipping_service_name:
+            lines.append(f"Shipped with {order.shipping_service_name}.")
+        if order.tracking_reference and not order.tracking_url:
+            lines.append(f"Tracking reference: {order.tracking_reference}")
+
+        text = "\n\n".join(lines)
+        if order.tracking_url:
+            text += f"\n\nTrack your delivery: {order.tracking_url}\n"
+
+        html = EmailService._lifecycle_html(
+            "Your order has shipped",
+            lines,
+            ("Track your delivery", order.tracking_url) if order.tracking_url else None,
+        )
+        return await EmailService.send(to=to, subject=subject, text=text, html=html)
+
+    @staticmethod
+    async def send_order_cancelled(*, to: str, order, refunded: bool) -> bool:
+        subject = f"Your NewFit order #{order.id} has been cancelled"
+        money = EmailService._format_money(order.total_cents, order.currency)
+        lines = [f"Order #{order.id} has been cancelled."]
+        if refunded:
+            lines.append(
+                f"Your payment of {money} has been refunded in full — it may "
+                "take a few days to reflect on your statement."
+            )
+        else:
+            lines.append("You have not been charged for this order.")
+
+        text = "\n\n".join(lines)
+        html = EmailService._lifecycle_html("Your order has been cancelled", lines)
+        return await EmailService.send(to=to, subject=subject, text=text, html=html)
+
+    @staticmethod
+    async def send_order_refunded(*, to: str, order, reason: str) -> bool:
+        subject = f"Your NewFit order #{order.id} has been refunded"
+        money = EmailService._format_money(order.total_cents, order.currency)
+        lines = [
+            reason,
+            f"Your payment of {money} has been refunded in full — it may take "
+            "a few days to reflect on your statement.",
+        ]
+        text = "\n\n".join(lines)
+        html = EmailService._lifecycle_html("Your payment has been refunded", lines)
+        return await EmailService.send(to=to, subject=subject, text=text, html=html)

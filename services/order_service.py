@@ -71,6 +71,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     },
     OrderStatus.delivered.value: set(),
     OrderStatus.cancelled.value: set(),
+    OrderStatus.refunded.value: set(),
 }
 
 
@@ -110,15 +111,27 @@ class OrderService:
 
     @staticmethod
     def _adjust_stock(order: Order, session: Session, *, restock: bool) -> None:
-        """Deduct (restock=False) or return (restock=True) inventory for an order."""
+        """Deduct (restock=False) or return (restock=True) inventory for an order.
+
+        Product rows are locked (SELECT ... FOR UPDATE) before the
+        availability check so two payments confirming at the same moment
+        can't both claim the same last units. Locks are taken in product-id
+        order so concurrent orders can't deadlock each other."""
         order_items = session.exec(
             select(OrderItem).where(OrderItem.order_id == order.id)
         ).all()
 
+        product_ids = sorted(
+            {item.product_id for item in order_items if item.product_id}
+        )
+        products: dict[int, Product] = {}
+        for product_id in product_ids:
+            product = session.get(Product, product_id, with_for_update=True)
+            if product:
+                products[product_id] = product
+
         for item in order_items:
-            if not item.product_id:
-                continue
-            product = session.get(Product, item.product_id)
+            product = products.get(item.product_id) if item.product_id else None
             if not product:
                 continue
             delta = item.quantity if restock else -item.quantity
@@ -138,10 +151,47 @@ class OrderService:
 
     @staticmethod
     async def _fulfill_order(order: Order, session: Session) -> None:
-        if order.status in COMMITTED_STATUSES:
+        # Re-read the order under a row lock: the Paystack webhook and the
+        # browser-side verify can arrive together for the same payment, and
+        # without the lock both would see 'pending' and deduct stock twice.
+        session.refresh(order, with_for_update=True)
+        if (
+            order.status in COMMITTED_STATUSES
+            or order.status == OrderStatus.refunded.value
+        ):
             return
 
-        OrderService._adjust_stock(order, session, restock=False)
+        if order.status == OrderStatus.cancelled.value:
+            # The order was cancelled (customer or admin) while the payment
+            # was landing; return the charge instead of fulfilling a dead
+            # order.
+            await OrderService._refund_dead_order(
+                order,
+                session,
+                reason=(
+                    f"Order #{order.id} was cancelled, but your payment still "
+                    "went through."
+                ),
+            )
+            return
+
+        try:
+            OrderService._adjust_stock(order, session, restock=False)
+        except HTTPException:
+            # The customer paid, but another order claimed the last stock
+            # between checkout and payment confirmation. Refund instead of
+            # leaving the order stuck pending (and the webhook failing
+            # forever).
+            session.rollback()
+            await OrderService._refund_dead_order(
+                order,
+                session,
+                reason=(
+                    f"The last stock for order #{order.id} sold to another "
+                    "shopper moments before your payment was confirmed."
+                ),
+            )
+            return
 
         # Discount usage counts only successful payments, so abandoned pending
         # checkouts never consume a code's limited uses.
@@ -155,6 +205,63 @@ class OrderService:
 
         # Best-effort confirmation email; must never affect fulfillment.
         await OrderService._send_confirmation_email(order, session)
+
+    @staticmethod
+    async def _refund_dead_order(
+        order: Order, session: Session, *, reason: str
+    ) -> None:
+        """Refund a successful payment for an order that can't be fulfilled
+        (stock sold out first, or the order was cancelled while paying).
+
+        The order is marked 'refunded' only after Paystack accepts the refund;
+        if the refund call fails the order keeps its status and the resulting
+        502 makes the webhook/verify retry land here again."""
+        # Re-lock after the rollback so two concurrent confirmations can't
+        # both issue a refund for the same order.
+        session.refresh(order, with_for_update=True)
+        if order.status == OrderStatus.refunded.value:
+            return
+
+        await PaystackService.refund_transaction(order.paystack_reference)
+
+        order.status = OrderStatus.refunded.value
+        order.updated_at = datetime.now(timezone.utc)
+        session.add(order)
+        session.commit()
+
+        await OrderService._send_lifecycle_email(
+            order, session, kind="refunded", reason=reason
+        )
+
+    @staticmethod
+    async def _send_lifecycle_email(
+        order: Order,
+        session: Session,
+        *,
+        kind: str,
+        refunded: bool = False,
+        reason: str = "",
+    ) -> None:
+        """Best-effort shipped/cancelled/refunded notification; must never
+        affect the order operation that triggered it."""
+        if not EmailService.is_configured():
+            return
+        try:
+            user = session.get(User, order.user_id)
+            if not user or not user.email:
+                return
+            if kind == "shipped":
+                await EmailService.send_order_shipped(to=user.email, order=order)
+            elif kind == "cancelled":
+                await EmailService.send_order_cancelled(
+                    to=user.email, order=order, refunded=refunded
+                )
+            elif kind == "refunded":
+                await EmailService.send_order_refunded(
+                    to=user.email, order=order, reason=reason
+                )
+        except Exception:  # noqa: BLE001 - notification email is non-critical
+            pass
 
     @staticmethod
     async def _send_confirmation_email(order: Order, session: Session) -> None:
@@ -759,11 +866,15 @@ class OrderService:
         status: OrderStatus,
         session: Session,
     ) -> AdminOrderPublic:
+        # Lock the order row so this status change can't interleave with a
+        # concurrent payment confirmation (e.g. cancelling while a webhook
+        # marks the order paid) and leave stock adjusted inconsistently.
         row = session.exec(
             select(Order, User.email)
             .join(User, User.id == Order.user_id)
             .where(Order.id == order_id)
             .options(selectinload(Order.items))
+            .with_for_update(of=Order)
         ).first()
         if not row:
             raise HTTPException(status_code=404, detail="Order not found")
@@ -788,6 +899,17 @@ class OrderService:
         was_committed = current_status in COMMITTED_STATUSES
         will_be_committed = target_status in COMMITTED_STATUSES
 
+        # Cancelling an order whose payment was captured must return the
+        # money. Refund first: if Paystack rejects it, the 502 aborts the
+        # status change and the order stays as it was.
+        refund_issued = (
+            target_status == OrderStatus.cancelled.value
+            and was_committed
+            and bool(order.paystack_reference)
+        )
+        if refund_issued:
+            await PaystackService.refund_transaction(order.paystack_reference)
+
         if will_be_committed and not was_committed:
             OrderService._adjust_stock(order, session, restock=False)
         elif was_committed and target_status == OrderStatus.cancelled.value:
@@ -798,4 +920,44 @@ class OrderService:
         session.add(order)
         session.commit()
         session.refresh(order)
+
+        if target_status == OrderStatus.shipped.value:
+            await OrderService._send_lifecycle_email(order, session, kind="shipped")
+        elif target_status == OrderStatus.cancelled.value:
+            await OrderService._send_lifecycle_email(
+                order, session, kind="cancelled", refunded=refund_issued
+            )
+
         return OrderService._to_admin_public(order, user_email)
+
+    @staticmethod
+    async def cancel_order(
+        user: UserPublic, order_id: int, session: Session
+    ) -> OrderPublic:
+        """Customer self-service cancellation, only while the order is still
+        awaiting payment. If a payment does land afterwards (the cancel racing
+        a slow confirmation), _fulfill_order refunds it instead of fulfilling."""
+        order = session.exec(
+            select(Order)
+            .where(Order.id == order_id, Order.user_id == user.id)
+            .options(selectinload(Order.items))
+            .with_for_update(of=Order)
+        ).first()
+        if not order:
+            raise HTTPException(status_code=404, detail="Order not found")
+        if order.status != OrderStatus.pending.value:
+            raise HTTPException(
+                status_code=400,
+                detail="Only orders still awaiting payment can be cancelled.",
+            )
+
+        order.status = OrderStatus.cancelled.value
+        order.updated_at = datetime.now(timezone.utc)
+        session.add(order)
+        session.commit()
+        session.refresh(order)
+
+        await OrderService._send_lifecycle_email(
+            order, session, kind="cancelled", refunded=False
+        )
+        return OrderService._to_public(order)

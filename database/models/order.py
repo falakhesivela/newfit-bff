@@ -16,6 +16,9 @@ class OrderStatus(str, Enum):
     shipped = "shipped"
     delivered = "delivered"
     cancelled = "cancelled"
+    # Payment succeeded but stock sold out before fulfillment; the charge was
+    # returned via Paystack. Set automatically, never by an admin.
+    refunded = "refunded"
 
 
 class OrderItemBase(SQLModel):
