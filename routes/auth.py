@@ -4,7 +4,14 @@ from fastapi import APIRouter, Depends
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlmodel import Session
 
-from database.models import UserCreate, UserPublic
+from database.models import (
+    PasswordChangeRequest,
+    PasswordResetConfirm,
+    PasswordResetRequest,
+    UserCreate,
+    UserProfileUpdate,
+    UserPublic,
+)
 from database.models.token import Token
 from database.session import get_session
 from dependencies.user import get_active_user
@@ -62,3 +69,54 @@ async def logout(
 async def me(current_user: UserPublic = Depends(get_active_user)):
     """Get logged in user details"""
     return current_user
+
+
+@router.patch("/me", response_model=UserPublic)
+async def update_me(
+    body: UserProfileUpdate,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(get_active_user),
+):
+    """Update the logged in user's profile"""
+    return await AuthService.update_profile(
+        user_id=current_user.id, full_name=body.full_name, session=session
+    )
+
+
+@router.post("/change-password")
+async def change_password(
+    body: PasswordChangeRequest,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(get_active_user),
+):
+    """Change password (requires the current password)"""
+    await AuthService.change_password(
+        user_id=current_user.id,
+        current_password=body.current_password,
+        new_password=body.new_password,
+        session=session,
+    )
+    return {"ok": True}
+
+
+@router.post("/forgot-password")
+async def forgot_password(
+    body: PasswordResetRequest,
+    session: Session = Depends(get_session),
+):
+    """Email a password reset link. Always returns ok to avoid revealing
+    which emails have accounts."""
+    await AuthService.request_password_reset(email=body.email, session=session)
+    return {"ok": True}
+
+
+@router.post("/reset-password")
+async def reset_password(
+    body: PasswordResetConfirm,
+    session: Session = Depends(get_session),
+):
+    """Set a new password using an emailed reset token"""
+    await AuthService.reset_password(
+        token=body.token, new_password=body.new_password, session=session
+    )
+    return {"ok": True}

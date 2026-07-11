@@ -1,13 +1,17 @@
-from datetime import datetime
+import csv
+import io
+from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlmodel import Session
 
 from database.models import (
     AdminCustomerDetail,
     AdminOrderListResponse,
     AdminOrderPublic,
+    AdminReviewListResponse,
+    AdminReviewPublic,
     AdminStats,
     DiscountCodeCreate,
     DiscountCodePublic,
@@ -21,6 +25,7 @@ from database.session import get_session
 from dependencies.user import require_admin
 from services.discount_service import DiscountService
 from services.order_service import OrderService
+from services.review_service import ReviewService
 from services.product_service import ProductService
 from services.stats_service import StatsService
 from services.user_service import UserService
@@ -113,6 +118,153 @@ async def list_admin_orders(
     )
 
 
+def _csv_response(rows: list[list], header: list[str], filename: str) -> Response:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(header)
+    writer.writerows(rows)
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _rand(cents: Optional[int]) -> str:
+    return f"{(cents or 0) / 100:.2f}"
+
+
+@router.get("/export/orders.csv")
+async def export_orders_csv(
+    session: Session = Depends(get_session),
+    status: Optional[OrderStatus] = Query(default=None),
+    q: Optional[str] = Query(default=None, max_length=255),
+    date_from: Optional[datetime] = Query(default=None),
+    date_to: Optional[datetime] = Query(default=None),
+    current_user: UserPublic = Depends(require_admin),
+):
+    """Accounting export of orders matching the given filters."""
+    result = await OrderService.list_admin_orders(
+        session=session,
+        status=status.value if status else None,
+        q=q,
+        date_from=date_from,
+        date_to=date_to,
+        limit=100_000,
+        offset=0,
+    )
+    rows = []
+    for order in result.items:
+        subtotal_cents = (
+            order.total_cents - order.shipping_cents + (order.discount_cents or 0)
+        )
+        items_summary = "; ".join(
+            f"{item.quantity}x {item.product_name} ({item.size})"
+            for item in order.items
+        )
+        rows.append(
+            [
+                order.id,
+                order.created_at.isoformat(),
+                order.user_email,
+                order.status,
+                items_summary,
+                _rand(subtotal_cents),
+                order.discount_code or "",
+                _rand(order.discount_cents),
+                _rand(order.shipping_cents),
+                _rand(order.total_cents),
+                order.currency,
+                order.paystack_reference or "",
+                order.tracking_reference or "",
+            ]
+        )
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    return _csv_response(
+        rows,
+        [
+            "order_id",
+            "created_at",
+            "customer_email",
+            "status",
+            "items",
+            "subtotal",
+            "discount_code",
+            "discount",
+            "shipping",
+            "total",
+            "currency",
+            "payment_reference",
+            "tracking_reference",
+        ],
+        f"orders-{stamp}.csv",
+    )
+
+
+@router.get("/export/products.csv")
+async def export_products_csv(
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(require_admin),
+):
+    """Full catalog export for bulk review/editing in a spreadsheet."""
+    from database.models import Category
+    from sqlmodel import select
+
+    products = await ProductService.list_admin_products(session=session)
+    category_names = {
+        category.id: category.name
+        for category in session.exec(select(Category)).all()
+    }
+    rows = []
+    for product in products:
+        rows.append(
+            [
+                product.id,
+                product.name,
+                product.slug,
+                category_names.get(product.category_id, ""),
+                _rand(product.price_cents),
+                _rand(product.sale_price_cents) if product.sale_price_cents else "",
+                product.currency,
+                product.stock,
+                "; ".join(
+                    f"{key}={qty}"
+                    for key, qty in (product.variant_stock or {}).items()
+                ),
+                ", ".join(product.sizes or []),
+                ", ".join(product.colors or []),
+                "yes" if product.is_active else "no",
+                product.badge or "",
+                product.materials or "",
+                product.weight_grams or "",
+                product.created_at.isoformat(),
+            ]
+        )
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    return _csv_response(
+        rows,
+        [
+            "id",
+            "name",
+            "slug",
+            "category",
+            "price",
+            "sale_price",
+            "currency",
+            "stock",
+            "variant_stock",
+            "sizes",
+            "colors",
+            "active",
+            "badge",
+            "materials",
+            "weight_grams",
+            "created_at",
+        ],
+        f"products-{stamp}.csv",
+    )
+
+
 @router.get("/orders/{order_id}", response_model=AdminOrderPublic)
 async def get_admin_order(
     order_id: int,
@@ -132,6 +284,37 @@ async def update_admin_order_status(
     return await OrderService.update_order_status(
         order_id=order_id, status=body.status, session=session
     )
+
+
+@router.get("/reviews", response_model=AdminReviewListResponse)
+async def list_admin_reviews(
+    session: Session = Depends(get_session),
+    status: Optional[str] = Query(default=None, pattern="^(pending|approved)$"),
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current_user: UserPublic = Depends(require_admin),
+):
+    return await ReviewService.list_admin_reviews(
+        session=session, status=status, limit=limit, offset=offset
+    )
+
+
+@router.post("/reviews/{review_id}/approve", response_model=AdminReviewPublic)
+async def approve_admin_review(
+    review_id: int,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(require_admin),
+):
+    return await ReviewService.approve_review(review_id=review_id, session=session)
+
+
+@router.delete("/reviews/{review_id}", status_code=204)
+async def delete_admin_review(
+    review_id: int,
+    session: Session = Depends(get_session),
+    current_user: UserPublic = Depends(require_admin),
+):
+    await ReviewService.delete_review(review_id=review_id, session=session)
 
 
 @router.get("/discounts", response_model=list[DiscountCodePublic])

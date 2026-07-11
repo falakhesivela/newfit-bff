@@ -1,3 +1,5 @@
+import hashlib
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -6,12 +8,15 @@ from sqlmodel import Session, select
 from fastapi import HTTPException
 from utils.password_hashing import hash_password, verify_password
 from utils.tokens import create_access_token, create_refresh_token
-from database.models.token import RefreshToken, Token
+from database.models.token import PasswordResetToken, RefreshToken, Token
+from services.email_service import EmailService
 from jose import JWTError, jwt
 import os
 from dotenv import load_dotenv
 
 load_dotenv()
+
+RESET_TOKEN_TTL_MINUTES = 60
 
 
 class AuthService:
@@ -176,3 +181,155 @@ class AuthService:
     async def logout(refresh_token: str, session: Session):
         await AuthService.revoke_refresh_token(refresh_token, session)
         return {"message": "Logged out successfully"}
+
+    # --- password reset --------------------------------------------------------
+    @staticmethod
+    def _revoke_all_refresh_tokens(user_id: int, session: Session) -> None:
+        tokens = session.exec(
+            select(RefreshToken).where(
+                RefreshToken.user_id == user_id,
+                RefreshToken.revoked == False,  # noqa: E712
+            )
+        ).all()
+        for token in tokens:
+            token.revoked = True
+            session.add(token)
+
+    @staticmethod
+    async def request_password_reset(email: str, session: Session) -> None:
+        """Issue a reset token and email it. Silently does nothing for unknown
+        emails so the endpoint can't be used to probe which accounts exist."""
+        user = session.exec(
+            select(User).where(User.email == email.strip().lower())
+        ).first()
+        if not user or not user.is_active:
+            return
+
+        # One live token per user: invalidate any earlier unused ones.
+        previous = session.exec(
+            select(PasswordResetToken).where(
+                PasswordResetToken.user_id == user.id,
+                PasswordResetToken.used == False,  # noqa: E712
+            )
+        ).all()
+        for token in previous:
+            token.used = True
+            session.add(token)
+
+        raw_token = secrets.token_urlsafe(32)
+        session.add(
+            PasswordResetToken(
+                user_id=user.id,
+                token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
+                expires_at=datetime.now(timezone.utc)
+                + timedelta(minutes=RESET_TOKEN_TTL_MINUTES),
+            )
+        )
+        session.commit()
+
+        frontend = (
+            os.getenv("PUBLIC_FRONTEND_URL", "").strip().rstrip("/")
+            or "http://localhost:3000"
+        )
+        reset_link = f"{frontend}/reset-password?token={raw_token}"
+        await EmailService.send(
+            to=user.email,
+            subject="Reset your password",
+            text=(
+                "We received a request to reset your password.\n\n"
+                f"Reset it here (link expires in {RESET_TOKEN_TTL_MINUTES} minutes):\n"
+                f"{reset_link}\n\n"
+                "If you didn't request this, you can safely ignore this email."
+            ),
+            html=(
+                '<div style="font-family:Helvetica,Arial,sans-serif;max-width:560px;'
+                'margin:0 auto;color:#1a1a1a">'
+                '<h1 style="font-size:20px">Reset your password</h1>'
+                "<p>We received a request to reset your password. The link expires in "
+                f"{RESET_TOKEN_TTL_MINUTES} minutes.</p>"
+                f'<p style="margin:24px 0"><a href="{reset_link}" '
+                'style="background:#1a1a1a;color:#fff;padding:12px 24px;'
+                'text-decoration:none">Choose a new password</a></p>'
+                '<p style="color:#888;font-size:12px">If you didn\'t request this, '
+                "ignore this email — your password is unchanged.</p></div>"
+            ),
+        )
+
+    @staticmethod
+    async def reset_password(
+        token: str, new_password: str, session: Session
+    ) -> None:
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        reset = session.exec(
+            select(PasswordResetToken).where(
+                PasswordResetToken.token_hash == token_hash
+            )
+        ).first()
+        if (
+            not reset
+            or reset.used
+            or AuthService._as_utc(reset.expires_at) < datetime.now(timezone.utc)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="This reset link is invalid or has expired. Request a new one.",
+            )
+
+        user = session.get(User, reset.user_id)
+        if not user or not user.is_active:
+            raise HTTPException(
+                status_code=400,
+                detail="This reset link is invalid or has expired. Request a new one.",
+            )
+
+        try:
+            user.hashed_password = hash_password(new_password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        reset.used = True
+        session.add(user)
+        session.add(reset)
+        # A password reset signs the account out everywhere.
+        AuthService._revoke_all_refresh_tokens(user.id, session)
+        session.commit()
+
+    # --- profile ---------------------------------------------------------------
+    @staticmethod
+    async def update_profile(
+        user_id: int, full_name: Optional[str], session: Session
+    ) -> UserPublic:
+        user = session.get(User, user_id)
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        if full_name is not None:
+            user.full_name = full_name.strip() or None
+        session.add(user)
+        session.commit()
+        session.refresh(user)
+        return UserPublic(**user.model_dump())
+
+    @staticmethod
+    async def change_password(
+        user_id: int,
+        current_password: str,
+        new_password: str,
+        session: Session,
+    ) -> None:
+        user = session.get(User, user_id)
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        if not user.hashed_password or not verify_password(
+            current_password, user.hashed_password
+        ):
+            raise HTTPException(
+                status_code=400, detail="Current password is incorrect."
+            )
+        try:
+            user.hashed_password = hash_password(new_password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        session.add(user)
+        # Sign out other sessions; the current one keeps its access token and
+        # will re-authenticate on the next login.
+        AuthService._revoke_all_refresh_tokens(user.id, session)
+        session.commit()

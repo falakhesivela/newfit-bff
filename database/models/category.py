@@ -9,6 +9,9 @@ if TYPE_CHECKING:
 class CategoryBase(SQLModel):
     name: str = Field(index=True, max_length=255)
     slug: str = Field(unique=True, index=True, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=500)
+    image_url: Optional[str] = Field(default=None, max_length=1000)
+    sort_order: int = Field(default=0)
 
 
 class Category(CategoryBase, table=True):
@@ -27,3 +30,6 @@ class CategoryPublic(CategoryBase):
 class CategoryUpdate(SQLModel):
     name: Optional[str] = Field(default=None, max_length=255)
     slug: Optional[str] = Field(default=None, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=500)
+    image_url: Optional[str] = Field(default=None, max_length=1000)
+    sort_order: Optional[int] = None

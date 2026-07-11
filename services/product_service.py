@@ -2,6 +2,8 @@ from datetime import datetime, timezone
 from typing import Literal, Optional
 
 from fastapi import HTTPException
+from sqlalchemy import and_, case, cast, func, not_
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import selectinload
 from sqlmodel import Session, col, select
 
@@ -15,6 +17,7 @@ from database.models import (
     ProductImagePublic,
     ProductPublic,
     ProductUpdate,
+    ShopProductListResponse,
     ShopProductPublic,
 )
 from services.stock_utils import sync_stock_from_variants, total_stock
@@ -185,6 +188,15 @@ class ProductService:
         return ProductService._to_shop_public(product)
 
     @staticmethod
+    def _effective_price_expr():
+        """SQL expression for the charged price (sale price when valid)."""
+        sale_valid = and_(
+            Product.sale_price_cents.isnot(None),
+            Product.sale_price_cents < Product.price_cents,
+        )
+        return case((sale_valid, Product.sale_price_cents), else_=Product.price_cents)
+
+    @staticmethod
     async def list_products(
         session: Session,
         *,
@@ -193,12 +205,19 @@ class ProductService:
         sort: Literal["featured", "price_asc", "price_desc"] = "featured",
         is_active: bool = True,
         on_sale: Optional[bool] = None,
-    ) -> list[ShopProductPublic]:
-        statement = (
-            select(Product)
-            .where(Product.is_active == is_active)
-            .options(*ProductService._product_load_options())
+        min_price_cents: Optional[int] = None,
+        max_price_cents: Optional[int] = None,
+        size: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> ShopProductListResponse:
+        effective_price = ProductService._effective_price_expr()
+        sale_condition = and_(
+            Product.sale_price_cents.isnot(None),
+            Product.sale_price_cents < Product.price_cents,
         )
+
+        filters = [Product.is_active == is_active]
 
         if category_slug:
             normalized = category_slug.lower().replace(" ", "-")
@@ -210,32 +229,52 @@ class ProductService:
                 )
             ).first()
             if not category:
-                return []
-            statement = statement.where(Product.category_id == category.id)
+                return ShopProductListResponse(limit=limit, offset=offset)
+            filters.append(Product.category_id == category.id)
 
         if search:
-            statement = statement.where(col(Product.name).ilike(f"%{search}%"))
+            filters.append(col(Product.name).ilike(f"%{search}%"))
+        if on_sale is True:
+            filters.append(sale_condition)
+        elif on_sale is False:
+            filters.append(not_(sale_condition))
+        if min_price_cents is not None:
+            filters.append(effective_price >= min_price_cents)
+        if max_price_cents is not None:
+            filters.append(effective_price <= max_price_cents)
+        if size:
+            filters.append(cast(Product.sizes, JSONB).contains([size]))
 
+        total = int(
+            session.exec(select(func.count(Product.id)).where(*filters)).one()
+        )
+
+        statement = (
+            select(Product)
+            .where(*filters)
+            .options(*ProductService._product_load_options())
+        )
         if sort == "price_asc":
-            statement = statement.order_by(Product.price_cents.asc())
+            statement = statement.order_by(effective_price.asc(), Product.id.asc())
         elif sort == "price_desc":
-            statement = statement.order_by(Product.price_cents.desc())
+            statement = statement.order_by(effective_price.desc(), Product.id.asc())
         else:
-            statement = statement.order_by(Product.created_at.desc())
+            statement = statement.order_by(
+                Product.created_at.desc(), Product.id.desc()
+            )
+
+        if offset:
+            statement = statement.offset(offset)
+        if limit is not None:
+            statement = statement.limit(limit)
 
         products = session.exec(statement).all()
-        shop_products = [
-            ProductService._to_shop_public(product) for product in products
-        ]
-        if on_sale is True:
-            return [product for product in shop_products if product.is_on_sale]
-        if on_sale is False:
-            return [product for product in shop_products if not product.is_on_sale]
-        return shop_products
-
-    @staticmethod
-    async def get_products(session: Session):
-        return await ProductService.list_products(session=session)
+        return ShopProductListResponse(
+            items=[ProductService._to_shop_public(product) for product in products],
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
 
     @staticmethod
     async def update_product(
@@ -255,6 +294,9 @@ class ProductService:
         update_data = product_update.model_dump(
             exclude_unset=True, exclude={"images"}
         )
+        # Snapshot inventory so a restock (0 -> >0) can trigger stock alerts.
+        prev_stock = db_product.stock or 0
+        prev_variant_stock = dict(db_product.variant_stock or {})
         next_price = update_data.get("price_cents", db_product.price_cents)
         next_sale = (
             update_data["sale_price_cents"]
@@ -284,6 +326,19 @@ class ProductService:
         session.add(db_product)
         session.commit()
         session.refresh(db_product)
+
+        # Best-effort back-in-stock notifications; never block the save.
+        try:
+            from services.stock_alert_service import StockAlertService
+
+            await StockAlertService.notify_restock(
+                product=db_product,
+                prev_stock=prev_stock,
+                prev_variant_stock=prev_variant_stock,
+                session=session,
+            )
+        except Exception:  # noqa: BLE001 - notifications must not break updates
+            pass
 
         product_with_images = session.exec(
             select(Product)

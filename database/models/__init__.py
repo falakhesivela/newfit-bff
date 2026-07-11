@@ -1,11 +1,15 @@
 from database.models.user import (
+    PasswordChangeRequest,
+    PasswordResetConfirm,
+    PasswordResetRequest,
     User,
     UserAdminUpdate,
     UserBase,
     UserCreate,
+    UserProfileUpdate,
     UserPublic,
 )
-from database.models.token import Token, RefreshToken
+from database.models.token import PasswordResetToken, Token, RefreshToken
 from database.models.category import (
     Category,
     CategoryBase,
@@ -27,6 +31,7 @@ from database.models.product import (
     ProductCreate,
     ProductPublic,
     ProductUpdate,
+    ShopProductListResponse,
     ShopProductPublic,
 )
 from database.models.promotion import (
@@ -54,6 +59,19 @@ from database.models.shipping import (
     ShippingAddress,
     ShippingRate,
 )
+from database.models.review import (
+    AdminReviewListResponse,
+    AdminReviewPublic,
+    Review,
+    ReviewCreate,
+    ReviewListResponse,
+    ReviewPublic,
+)
+from database.models.newsletter import (
+    NewsletterSubscribeRequest,
+    NewsletterSubscriber,
+)
+from database.models.stock_alert import StockAlert, StockAlertCreate
 from database.models.discount import (
     DiscountCode,
     DiscountCodeBase,
@@ -94,10 +112,15 @@ from database.models.order import (
 )
 
 __all__ = [
+    "PasswordChangeRequest",
+    "PasswordResetConfirm",
+    "PasswordResetRequest",
+    "PasswordResetToken",
     "User",
     "UserAdminUpdate",
     "UserBase",
     "UserCreate",
+    "UserProfileUpdate",
     "UserPublic",
     "Token",
     "RefreshToken",
@@ -117,6 +140,7 @@ __all__ = [
     "ProductCreate",
     "ProductPublic",
     "ProductUpdate",
+    "ShopProductListResponse",
     "ShopProductPublic",
     "Promotion",
     "PromotionBase",
@@ -151,6 +175,16 @@ __all__ = [
     "RateRequest",
     "ShippingAddress",
     "ShippingRate",
+    "AdminReviewListResponse",
+    "AdminReviewPublic",
+    "Review",
+    "ReviewCreate",
+    "ReviewListResponse",
+    "ReviewPublic",
+    "NewsletterSubscribeRequest",
+    "NewsletterSubscriber",
+    "StockAlert",
+    "StockAlertCreate",
     "DiscountCode",
     "DiscountCodeBase",
     "DiscountCodeCreate",

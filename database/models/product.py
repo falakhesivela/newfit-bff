@@ -129,6 +129,13 @@ class ShopProductPublic(SQLModel):
     is_active: bool
 
 
+class ShopProductListResponse(SQLModel):
+    items: list[ShopProductPublic] = Field(default_factory=list)
+    total: int = 0
+    limit: Optional[int] = None
+    offset: int = 0
+
+
 class ProductUpdate(SQLModel):
     name: Optional[str] = Field(default=None, max_length=255)
     slug: Optional[str] = Field(default=None, max_length=255)

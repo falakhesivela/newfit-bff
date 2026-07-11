@@ -47,3 +47,21 @@ class UserPublic(UserBase):
 class UserAdminUpdate(SQLModel):
     is_admin: Optional[bool] = None
     is_active: Optional[bool] = None
+
+
+class UserProfileUpdate(SQLModel):
+    full_name: Optional[str] = Field(default=None, max_length=255)
+
+
+class PasswordChangeRequest(SQLModel):
+    current_password: str
+    new_password: str = Field(min_length=8, max_length=72)
+
+
+class PasswordResetRequest(SQLModel):
+    email: str = Field(max_length=255)
+
+
+class PasswordResetConfirm(SQLModel):
+    token: str = Field(max_length=255)
+    new_password: str = Field(min_length=8, max_length=72)

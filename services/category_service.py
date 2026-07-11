@@ -17,7 +17,9 @@ class CategoryService:
 
     @staticmethod
     async def list_categories(session: Session) -> list[CategoryPublic]:
-        categories = session.exec(select(Category).order_by(Category.name)).all()
+        categories = session.exec(
+            select(Category).order_by(Category.sort_order, Category.name)
+        ).all()
         return [CategoryService._to_public(category) for category in categories]
 
     @staticmethod
